@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.49_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.50_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -982,9 +982,9 @@ report('F27 歌词模式置前/白闪根治(隐藏黑帧+全白保护+过期放�
 f28_static = (
     'def _is_layered_hwnd(hwnd):' in src and
     'if _is_layered_hwnd(hwnd):' in src and       # grab_window 开头强制纠正
-    'def resize_lyrics_letterbox(' in src and
+    'def resize_lyrics_by_height(' in src and
     'def sanitize_lyrics_frame(' in src and
-    'small = resize_lyrics_letterbox(frm, 160, 80)' in src and
+    'small = resize_lyrics_by_height(frm, 160, 80' in src and
     'return sanitize_lyrics_frame(composed)' in src and
     '不置前、不抢焦点' in src
 )
@@ -1036,6 +1036,70 @@ except Exception as e:
 report('F28 V1.49：动态分层+保宽高比+白屏净化+零置前',
        f28_static and f28_no_front and f28_behavior,
        f'静态={f28_static} 零置前={f28_no_front} 行为={f28_behavior}')
+
+# ---------- F29 V1.50: WGC静止不误判 + 歌词按高度缩放 ----------
+f29_static = (
+    # wgc_ensure 移除硬编码 1.0s 过期判定（时好时坏根因）
+    'if frm is not None and ts > 0:' in src and
+    '始终 \'ready\'' in src and
+    # 歌词按高度缩放函数 + 采集循环调用
+    'def resize_lyrics_by_height(' in src and
+    'height_fill=LYRICS_HEIGHT_FILL' in src and
+    'LYRICS_HEIGHT_FILL = 1.0' in src
+)
+
+f29_behavior = False
+try:
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('msu250', FINAL)
+    _m250 = _ilu.module_from_spec(_spec)
+    _saved_argv = sys.argv
+    sys.argv = [str(FINAL)]
+    _spec.loader.exec_module(_m250)
+    sys.argv = _saved_argv
+
+    # 行为1：歌词按高度缩放——800×40 宽横条，字应撑满 80px 高
+    wide = np.zeros((40, 800, 3), dtype=np.uint8)
+    wide[:, 380:420, :] = 255          # 中间一条白色"歌词"
+    rh = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=1.0)
+    # 高度方向：白色歌词条应放大到接近 80px（40→80，2倍），不再是 letterbox 的 8px
+    white_rows = int(np.sum(np.any(rh > 128, axis=2).any(axis=1)))
+    ok_height = rh.shape == (80, 160, 3) and white_rows >= 70
+
+    # 行为2：height_fill 生效——0.5 时白色条只占约 40px 高
+    rh_half = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=0.5)
+    white_rows_half = int(np.sum(np.any(rh_half > 128, axis=2).any(axis=1)))
+    ok_fill = 30 <= white_rows_half <= 50
+
+    # 行为3：wgc_ensure 静止不误判——会话存活+曾收帧，即使帧很旧也返回 ready
+    _saved_platform = _m250.sys.platform
+    _m250.sys.platform = 'win32'
+    try:
+        with _m250._WGC_LOCK:
+            _m250._WGC_STATE['ctrl'] = object()
+            _m250._WGC_STATE['hwnd'] = 777
+            _m250._WGC_STATE['frame'] = np.zeros((80, 160, 3), dtype=np.uint8)
+            _m250._WGC_STATE['ts'] = _m250.time.time() - 30.0   # 30 秒未推帧(静止)
+            _m250._WGC_STATE['start_ts'] = _m250.time.time() - 100.0
+            _m250._WGC_STATE['fail_hwnds'] = set()
+        st = _m250.wgc_ensure(777)
+        in_blacklist = 777 in _m250._WGC_STATE['fail_hwnds']
+        ctrl_alive = _m250._WGC_STATE['ctrl'] is not None
+        ok_static = (st == 'ready') and (not in_blacklist) and ctrl_alive
+    finally:
+        with _m250._WGC_LOCK:
+            _m250._WGC_STATE['ctrl'] = None
+            _m250._WGC_STATE['hwnd'] = 0
+            _m250._WGC_STATE['frame'] = None
+            _m250._WGC_STATE['ts'] = 0.0
+            _m250.sys.platform = _saved_platform
+
+    f29_behavior = ok_height and ok_fill and ok_static
+except Exception as e:
+    print(f'  F29 行为异常: {e!r}')
+report('F29 V1.50：WGC静止不误判+歌词按高度缩放',
+       f29_static and f29_behavior,
+       f'静态={f29_static} 行为={f29_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
