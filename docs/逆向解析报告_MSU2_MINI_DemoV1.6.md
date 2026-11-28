@@ -2815,3 +2815,82 @@ V1.52 在窗体拖到桌面边缘/移出屏幕外时，屏幕外的部分无法�
 `MSU2_MINI_DemoV1.53_最终版.exe` / `.py`。
 
 > 真机验证要点：把监控窗体拖到桌面边缘/移出屏幕外，LCD 应保留窗体最后一帧而非黑边/白屏；程序日志区应出现 `[抓屏诊断] hwnd=... 路径=普通-WGC` 或 `普通-矩形超界放弃`，据此确认抓屏路径。
+
+---
+
+## 第六十九章：V1.54 —— 真机日志推翻假设，超界时 PrintWindow 优先
+
+### 69.1 问题
+
+用户用 V1.53 真机测试后反馈："还是如此"（窗体移出桌面外部分仍不显示）。
+
+### 69.2 日志证据与根因推翻
+
+V1.53 的抓屏链路日志显示一切"健康"：
+
+```
+WGC 抗遮挡已启动: hwnd=132666
+[抓屏诊断] hwnd=132666 路径=普通-PrintWindow 矩形=(77, 126, 1904, 1169) 超界=False
+[抓屏诊断] hwnd=132666 路径=普通-WGC 矩形=(77, 126, 1904, 1169) 超界=False
+...
+[抓屏诊断] hwnd=132666 路径=普通-WGC 矩形=(196, 666, 1904, 1169) 超界=True
+[抓屏诊断] hwnd=132666 路径=普通-WGC 矩形=(268, 1223, 1904, 1169) 超界=True
+```
+
+三条关键结论：
+
+1. **没有出现"普通-矩形超界放弃"** → V1.53 堵住"退化到矩形抓屏抓黑边"的修复生效了。
+2. **超界检测准确** → `超界=True/False` 随窗口位置正确切换。
+3. **超界后只剩 WGC** → 因为 V1.53 逻辑是「WGC 有帧立即 `return`」，PrintWindow 永远轮不到。
+
+**根因**：V1.53 注释断言「WGC 抓的是窗口纹理，与屏幕位置无关，是唯一能捕获屏幕外部分的路径」——**这个假设是错的**。WGC 实际抓的是 DWM 合成表面，窗口移出屏幕后那部分区域 DWM 不再合成，返回的帧里就是黑边。而日志同时证明 **PrintWindow 对这些窗口有效**（启动时 `普通-PrintWindow` 出现，说明 `not _is_blank(frm)` 通过，抓到了非黑内容），且 PrintWindow 让应用把整窗重绘到内存 DC，**与屏幕位置无关**——才是屏幕外场景真正可靠的路径。
+
+### 69.3 改造
+
+按是否超界反转抓屏优先级（`grab_window` 普通窗体路径）：
+
+- **超界 `outside=True`**：
+  1. PrintWindow 优先，节流 0.12s（比未超界的 0.5s 更积极，便于窗口回到屏幕内即时恢复；同时避免每帧创建 DC/位图的开销）；
+  2. PW 无帧/全黑 → WGC 回退（`allow_stale=True`，至少保留屏幕内部分）；
+  3. 都失败 → 返回 `None` 保留上一帧。
+- **未超界 `outside=False`**：维持 V1.53 逻辑——WGC 优先（抗遮挡最佳）→ PrintWindow 回退 → 矩形抓屏兜底。
+- 新增诊断路径标签：`超界-PrintWindow优先` / `超界-WGC回退` / `超界-全路径失败保留上一帧`，真机可据此确认超界时究竟走的哪条路。
+
+核心代码片段：
+
+```python
+rect = self._window_rect(hwnd)
+outside = self.rect_outside_screen(rect) if rect else False
+if anti_occlusion:
+    if outside:
+        if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
+            self._pw_retry_ts = now
+            frm = self._grab_printwindow(hwnd)
+            if frm is not None and not _is_blank(frm):
+                self._diag_capture(hwnd, '超界-PrintWindow优先')
+                return frm
+        if wgc_ensure(hwnd) == 'ready':
+            frm = wgc_get_frame(max_age=6.0, allow_stale=True)
+            if frm is not None:
+                self._diag_capture(hwnd, '超界-WGC回退')
+                return frm
+    else:
+        # WGC 优先 → PrintWindow 回退（不变）
+        ...
+```
+
+### 69.4 验证
+
+- 语法通过；回归 **33 PASS / 0 FAIL**（新增 F33：静态 8 项 + 3 场景行为）。
+- F33 三场景：① 超界+PW有效+WGC有帧 → 必须走 PrintWindow（不取 WGC 帧）；② 未超界+WGC有帧 → 必须走 WGC（不调 PW）；③ 超界+PW全黑+WGC有帧 → 回退 WGC。用可控 fake clock（每次 `time()` +1s）保证节流条件确定性触发。
+- Wine/PyInstaller 打包成功，`MSU2_MINI_DemoV1.54_最终版.exe`。
+
+### 69.5 局限
+
+- PrintWindow 对硬件加速窗口（Chrome/视频/游戏/UWP）仍可能返回全黑，此时回退 WGC（屏幕外部分仍是黑边）——这是 GDI 重绘 API 的固有边界，无法在纯上位机侧突破。日志显示用户当前测试的两个窗口 PrintWindow 有效，预期改善。
+- 超界时 PW 节流 0.12s 意味着窗口回到屏幕内后最多 0.12s 才切回 WGC 优先路径，可忽略。
+
+### 69.6 交付
+`MSU2_MINI_DemoV1.54_最终版.exe` / `.py`。
+
+> 真机验证要点：窗体移出屏幕外后，日志区应出现 `[抓屏诊断] ... 路径=超界-PrintWindow优先`；LCD 上屏幕外部分应显示窗口内容而非黑边。若仍黑，说明 PrintWindow 对该窗口返回全黑，会出现 `超界-WGC回退`，属 API 固有限制。

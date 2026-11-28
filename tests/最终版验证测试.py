@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.53_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.54_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1233,6 +1233,105 @@ except Exception as e:
 report('F32 V1.53：移出屏幕外仍能捕获(stale复用+超界检测+节流重试)',
        f32_static and f32_behavior,
        f'静态={f32_static} 行为={f32_behavior}')
+
+# ---------- F33 V1.54: 超界时 PrintWindow 优先（根因修正） ----------
+f33_static = (
+    'outside = self.rect_outside_screen(rect) if rect else False' in src and
+    "self._diag_capture(hwnd, '超界-PrintWindow优先')" in src and
+    "self._diag_capture(hwnd, '超界-WGC回退')" in src and
+    "self._diag_capture(hwnd, '普通-WGC')" in src and
+    "self._diag_capture(hwnd, '超界-全路径失败保留上一帧')" in src and
+    '>= 0.12' in src and                          # 超界 PW 节流更积极
+    'WGC 抓的是 DWM 合成表面' in src and           # 根因注释在源码中
+    '_pw_retry_ts' in src                         # 节流仍在
+)
+
+# 行为：用可控 fake time + mock，验证超界/未超界两条路径优先级反转
+f33_behavior = False
+_ct3_saved, _pl3_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct = types.ModuleType('ctypes')
+    gu3, gg3 = _U32Print(), _GDI()
+    fake_ct.windll = types.SimpleNamespace(user32=gu3, gdi32=gg3)
+    fake_ct.create_string_buffer = _RawBuf
+    fake_ct.byref = lambda x: x
+    wt3 = types.ModuleType('ctypes.wintypes'); wt3.RECT = _Rect3
+    fake_ct.wintypes = wt3
+    sys.modules['ctypes'] = fake_ct
+    sys.platform = 'win32'
+
+    ns3 = {'sys': sys, 'np': np, 'print': print,
+           '_is_layered_hwnd': lambda h: False}
+
+    # 可控时间：每次调用 +1s，保证节流条件可 deterministic 触发
+    class _Clock:
+        def __init__(self): self.t = 100.0
+        def time(self): self.t += 1.0; return self.t
+    clk = _Clock()
+    ns3['time'] = clk
+
+    blank_mod = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank_mod)
+    exec(compile(blank_mod, '<f33-blank>', 'exec'), ns3)
+
+    cls = next(n for n in tree.body
+               if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
+
+    # mock WGC：可控 ready / 记录取帧次数
+    wgc3 = {'calls': 0, 'ready': True}
+    def _wgc_ensure3(h):
+        return 'ready' if wgc3['ready'] else 'failed'
+    def _wgc_get_frame3(*a, **k):
+        wgc3['calls'] += 1
+        return np.full((3, 4, 3), 40, dtype=np.uint8)
+    ns3['wgc_ensure'] = _wgc_ensure3
+    ns3['wgc_get_frame'] = _wgc_get_frame3
+    exec(compile(cm, '<f33-cap>', 'exec'), ns3)
+
+    cap = ns3['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    cap._window_rect = lambda h: (0, 0, 4, 3)
+    paths = []
+    cap._diag_capture = lambda h, p, d='': paths.append(p)
+    cap.grab_rect = lambda r: np.full((3, 4, 3), 99, dtype=np.uint8)
+
+    # 场景1：超界 + PW 有效 + WGC 有帧 → 必须走 PrintWindow（不取 WGC 帧）
+    cap.rect_outside_screen = lambda r: True
+    gg3.fill = 'content'
+    cap._pw_retry_ts = 0.0
+    gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
+    cap.grab_window(31, anti_occlusion=True)
+    ok1 = ('超界-PrintWindow优先' in paths and gu3.print_calls == 1
+           and wgc3['calls'] == 0)
+
+    # 场景2：未超界 + WGC 有帧 → 必须走 WGC，不走 PrintWindow
+    cap.rect_outside_screen = lambda r: False
+    gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
+    cap.grab_window(32, anti_occlusion=True)
+    ok2 = ('普通-WGC' in paths and wgc3['calls'] == 1
+           and gu3.print_calls == 0)
+
+    # 场景3：超界 + PW 全黑 + WGC 有帧 → 回退 WGC
+    cap.rect_outside_screen = lambda r: True
+    gg3.fill = 'black'
+    cap._pw_retry_ts = 0.0
+    gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
+    cap.grab_window(33, anti_occlusion=True)
+    ok3 = ('超界-WGC回退' in paths and wgc3['calls'] >= 1)
+
+    f33_behavior = ok1 and ok2 and ok3
+    if not f33_behavior:
+        print(f'  F33 子项: ok1={ok1} ok2={ok2} ok3={ok3} paths={paths}')
+finally:
+    sys.platform = _pl3_saved
+    if _ct3_saved is not None:
+        sys.modules['ctypes'] = _ct3_saved
+    else:
+        sys.modules.pop('ctypes', None)
+
+report('F33 V1.54：超界PrintWindow优先/未超界WGC优先(PW失败回退)',
+       f33_static and f33_behavior,
+       f'静态={f33_static} 行为={f33_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
