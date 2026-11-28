@@ -1,0 +1,3881 @@
+"""
+MSU2 MINI Demo V1.48 - 逆向还原/改造版源码
+============================================================
+来源 : MSU2_MINI_DemoV1.6(1).exe
+       PyInstaller 打包 / Python 3.11 / tkinter / pyserial
+性质 : "USB屏幕助手 V1.48" —— 串口 19200 驱动 MSN 系列 MCU 的
+       烧录、LCD 显示、PC 屏幕投屏上位机。
+
+还原方法 : PyInstaller 归档解包 -> marshal 加载 -> pycdc 逐函数反编译
+           -> 关键函数按 CPython 3.11 反汇编逐条手工校正。
+
+局限 :
+  * pycdc 对 Python 3.11 异常表(try/except)支持不完整，带异常处理的
+    函数其异常分支被扁平化；正常路径语义可靠，异常路径以反汇编为准。
+  * 这是"可读的等价逻辑"，非逐字原始源码，供学习/改造参考。
+  * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
+============================================================
+"""
+
+import serial
+import serial.tools.list_ports
+import time
+import threading
+import queue
+import psutil
+import os
+import pyautogui
+from datetime import datetime
+import tkinter as tk
+from tkinter import *
+import tkinter.filedialog
+from PIL import Image
+import sys
+import warnings
+import numpy as np
+warnings.filterwarnings('ignore', message='.*mss.*deprecated.*', category=DeprecationWarning)
+import tkinter.ttk as ttk
+
+
+def _set_dpi_awareness():
+    """Windows 高 DPI 感知（V1.48）。
+
+    问题背景：ParsecVDisplay 等虚拟显示器按【物理分辨率】创建，而进程若
+    未声明 DPI 感知，Windows 会对 mss/pyautogui 的 screen API 做 DPI 虚拟化，
+    返回【逻辑分辨率】和缩放后的坐标。日志里枚举到 2800x1575 = 1600x900×1.75
+    正是 175% 缩放的产物 —— 与 ParsecVDisplay 设置值对不上，且抓屏区域坐标
+    被偏移，投屏内容因此在硬件 LCD 上错位（向上移动）。
+
+    设为 Per-Monitor DPI Aware V2，让所有 screen API 返回真实物理坐标，
+    与虚拟屏设置一致、抓屏不再偏移。必须在任何窗口/抓屏调用之前执行。
+    """
+    if sys.platform != 'win32':
+        return '非Windows(跳过)'
+    try:
+        import ctypes
+        # Win10 1607+ 首选 PER_MONITOR_AWARE_V2
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+            return 'PER_MONITOR_V2'
+        except Exception:
+            pass
+        # Win8.1 回退
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            return 'PER_MONITOR'
+        except Exception:
+            pass
+        # Vista+ 最后回退
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+            return 'SYSTEM_AWARE'
+        except Exception:
+            pass
+        return '设置失败(使用系统默认)'
+    except Exception as e:
+        return '异常:%s' % e
+
+
+def _log_dpi_info():
+    """打印各显示器 DPI 缩放信息，便于核对 ParsecVDisplay 设置值。"""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        # 当前进程 DPI 感知模式下 GetDpiForSystem 返回真实 DPI
+        try:
+            dpi = u.GetDpiForSystem()
+            scale = dpi / 96.0
+            print('[DPI诊断] 系统DPI=%d 缩放=%.2f (96=100%%)' % (dpi, scale))
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+class MSN_Device:
+    def __init__(self, com, version):
+        self.com = com
+        self.version = version
+        self.name = 'MSN'
+        self.baud_rate = 19200
+
+My_MSN_Device = []
+
+class MSN_Data:
+    def __init__(self, name, unit, family, data):
+        self.name = name
+        self.unit = unit
+        self.family = family
+        self.data = data
+
+My_MSN_Data = []
+
+# RGB565 颜色常量
+RED    = 63488    # 0xF800
+GREEN  = 2016     # 0x07E0
+BLUE   = 31       # 0x001F
+WHITE  = 65535
+BLACK  = 0
+YELLOW = 65504
+GRAY0  = 61309
+GRAY1  = 33808
+GRAY2  = 16904
+
+hex_code = b''
+G_screnn0 = bytearray()
+G_screnn1 = bytearray()
+Img_data_use = bytearray()
+G_screnn0_OK = 0
+G_screnn1_OK = 0
+size_USE_X1 = 0
+size_USE_Y1 = 0
+Show_W = 800
+Show_H = 680   # V1.48: 增高以容纳新增的「时钟控制」行（秒数开关/字体选择/烧写）
+
+# 运行时全局状态 (模块入口处初始化)
+Device_State = 0
+State_change = 0
+State_machine = 0
+gif_num = 0                 # 动图帧计数（show_gif 用；原字节码为全局状态）
+Screen_Error = 0
+time_out = 0
+key_on = 0
+key_eff = 0
+_ADC_LOW_N = [0]            # ADC 连续低于阈值次数（按键去抖）
+_ADC_HIGH_N = [0]           # ADC 连续高于阈值次数（按键去抖）
+ADC_det = 125
+LCD_Change_now = 0
+LCD_Change_use = 0
+color_use = 0
+# V1.48: 颜色选择器状态联动 —— 记录上次关联状态，仅在"刚进入"状态2/4时设默认色
+_last_color_state = [-1]
+write_path1 = write_path2 = write_path3 = write_path4 = 0
+# V1.48: PC状态底图手动选择烧写（与背景/固件/相册/动图行结构一致）
+write_bg_flag = 0
+bg_file = 'PC状态图'          # 不含 .bin 后缀；烧写时由选中路径决定
+bg_path = None                # 选中的底图 bin 路径（手动选择）；恢复原图时指向内置默认底图
+photo_path1 = photo_path2 = photo_path3 = photo_path4 = ''
+path1 = path2 = path3 = path4 = ''
+# V1.48: 电子时钟控制——是否显示秒数、本机字体下拉、字库烧写标志/数据
+SHOW_SECONDS = False                 # 单选框：是否在角落显示小秒
+font_path = ''                       # 选中字体对应的本地字体文件(.ttf/.otf/.ttc)路径
+font_family = ''                     # 选中的字体族名（下拉预览显示用）
+FONT_ITEMS = []                      # [(字体族名, 字体文件路径)]，启动时枚举本机所有字体
+write_font_flag = 0                  # 字库烧写排队标志（状态机线程执行）
+font_bin_data = None                 # 生成的三段式时钟字库字节(37888B=148页)
+_last_sec_drawn = [-1]               # 兼容保留：V1.48 起秒并入一行，每行重画不再用此缓存
+D = 0
+ser = None
+Thread1 = None
+_CAPTURE_STOP = threading.Event()   # 采集线程停止信号
+_NO_DEV_WARNED = [False]            # 无设备警告只打印一次（去抖）
+_APP_RUNNING = [True]               # 全局运行标志：关闭窗口时置 False，停止 TIM1 递归定时器（避免进程残留）
+# V1.48: 实时网速采样状态 [上次时间戳, 上次累计收发字节]。首次调用只建立基准返回 0。
+# V1.48 起不再用于 PC 状态显示，保留函数备查。
+_net_sample = [None, 0]
+# V1.48: 磁盘读写活动率采样 [时间戳, 上次累计忙碌ms, 上次读写总字节, 是否有busy_time]
+_disk_sample = [None, 0, 0, None]
+# V1.48: Wifi 带宽占用率采样 [时间戳, 上次累计字节, 上次使用的网卡名]
+_wifi_sample = [None, 0, None]
+# V1.48: 可视化平滑+峰值保持状态 [EMA平滑值, 保持峰值]，分别对应 带宽(右下)/磁盘(左下)
+# 有活动立即跳起，活动停止后峰值按帧衰减，约 3 秒回落到 0，避免瞬时采样恒显 0。
+_net_vis = [0.0, 0.0]
+_disk_vis = [0.0, 0.0]
+
+# ---- 串口容错：瞬时异常绝不 close 句柄，改容错计数 + 自动重连 ----
+# 真机日志证据：切换显示模式时设备端 USB CDC 瞬时无响应 →
+# SER_Read 抛 ClearCommError(PermissionError 13) → 旧代码 ser.close() →
+# 句柄永久失效 → 上百次 OSError(9)/PortNotOpenError → 假性断联。
+_SER_FAIL_STREAK = [0]              # 连续失败次数（成功即清零）
+_SER_LOG_COUNT = [0]                # 失败日志计数（去抖用）
+_SER_LAST_PORT = [None]             # 记住端口名，供自动重连使用
+_SER_RECONN_THRESHOLD = 12          # 连续失败达到阈值才尝试重连
+
+# UI 控件句柄：原始字节码中 UI_Page 以 STORE_GLOBAL 写入，Get_MSN_Device / 状态机以 LOAD_GLOBAL 引用，故必须在模块顶层定义
+s1 = s2 = s3 = None
+Label1 = Label2 = Label3 = Label4 = Label5 = Label6 = Label7 = Label8 = None
+Label7 = None   # V1.48: PC状态底图行的路径显示 Label
+Text1 = None
+_DISPLAY_INIT_LOCK = threading.Lock()
+
+# ---- 新版界面：状态选择下拉 / 当前状态标签 / 烧写区显隐 ----
+STATE_NAMES = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册', '电子时钟', 'PC投屏']
+# State_machine 数值 0..5 与上表一一对应
+UI_STATE_COMBO = None     # 状态选择下拉框
+UI_STATE_LABEL = None     # 当前状态标签（显示【状态名】）
+UI_CONFIRM_BTN = None     # 确认按钮
+UI_SETTINGS_BTN = None    # 设置按钮（显隐烧写区）
+UI_BURN_WIDGETS = []      # 烧写区控件列表（可隐藏/显示）
+UI_BURN_VISIBLE = False   # 烧写区当前可见性（默认关闭，点『设置』展开）
+_SOURCE_COMBO = None      # 投屏来源下拉框(显示器/窗体)
+_SOURCE_BTN = None        # 投屏来源刷新按钮
+
+# ---- UI 线程安全调度 ----
+# 架构：UI_Page 在子线程 Thread2 运行 tkinter mainloop；设备逻辑在主线程。
+# tkinter 控件只能由创建它的线程操作，否则窗口关闭后抛
+# "RuntimeError: main thread is not in main loop"。
+# 所有跨线程的控件更新统一通过 ui_call() 投递到 UI 线程执行。
+UI_ROOT = None            # Tk 根窗口对象（UI 线程内赋值）
+_UI_RUNNING = False       # UI 线程是否存活（关闭时置 False，投递自动丢弃）
+UI_JOB_QUEUE = queue.Queue()   # 主线程 -> UI 线程的更新任务队列
+
+
+def ui_call(fn, *args, **kwargs):
+    """线程安全地把 fn(*args, **kwargs) 投递到 UI 线程执行。"""
+    if not _UI_RUNNING or UI_ROOT is None:
+        return False
+    try:
+        UI_JOB_QUEUE.put_nowait((fn, args, kwargs))
+        return True
+    except Exception:
+        return False
+
+# ---- GUI 日志桥：所有 print 同步投递到日志区（由 UI 线程执行） ----
+# 目的：真机上"识别一下马上断联"必须可观测。诊断日志不再只存在控制台，
+# 而是直接出现在界面"日志输出"区；console 版仍保留原始 stdout。
+_LOG_LIMIT = 600                      # 日志区最多保留行数，超出自动裁剪
+_LOG_HIGHFREQ = ('截屏耗时',)         # 60fps 高频日志降频显示
+_LOG_SKIP = [0]
+
+
+def _append_log_line(line):
+    """在 UI 线程内向日志区追加一行；调用方必须已切换到 UI 线程。"""
+    try:
+        if Text1 is None:
+            return
+        Text1.insert(END, line + '\n')
+        Text1.see(END)
+        _lines = int(Text1.index('end-1c').split('.')[0])
+        if _lines > _LOG_LIMIT:
+            Text1.delete('1.0', '%d.0' % (_lines - _LOG_LIMIT))
+    except Exception:
+        pass
+
+
+def _push_log(line):
+    """任意线程安全地投递一行日志。"""
+    ui_call(lambda: _append_log_line(line))
+
+
+class _GuiLogWriter:
+    """把 print 桥接到 GUI 日志区，同时保留原 stdout。"""
+
+    def __init__(self, orig):
+        self._orig = orig
+        self._buf = ''
+
+    def write(self, s):
+        if not s:
+            return 0
+        try:
+            if self._orig is not None:
+                self._orig.write(s)
+                self._orig.flush()
+        except Exception:
+            pass
+        self._buf += s
+        while '\n' in self._buf:
+            line, self._buf = self._buf.split('\n', 1)
+            line = line.rstrip()
+            if not line:
+                continue
+            if any(k in line for k in _LOG_HIGHFREQ):
+                _LOG_SKIP[0] += 1
+                if _LOG_SKIP[0] % 30 != 0:
+                    continue
+            _push_log(line)
+        return len(s)
+
+    def flush(self):
+        try:
+            if self._orig is not None:
+                self._orig.flush()
+        except Exception:
+            pass
+
+
+def _install_gui_log():
+    """在 UI 控件创建完成后调用，此后所有 print 自动进日志区。"""
+    try:
+        orig = sys.stdout
+    except Exception:
+        orig = None
+    sys.stdout = _GuiLogWriter(orig)
+
+
+# ============================================================================
+# 【增强模块 1】60fps 高速采集 + 【增强模块 2】投屏来源选择(显示器+窗体)（已内联，无需外部文件）
+# ----------------------------------------------------------------------------
+# 三板斧：dxcam/mss 高速采集 -> numpy 向量化 RGB565 -> FrameLimiter 精确 60fps
+# 协议不变：resize_crop -> to_rgb565_fast -> Screen_Date_Process 逐字节等价
+# 带宽保护：USB Full Speed CDC ~900KB/s，帧长超预算时自动降帧，动态画面不丢包
+# ============================================================================
+TARGET_FPS = 60
+FRAME_INTERVAL = 1.0 / TARGET_FPS
+USB_CDC_BW = 900000                          # CH32X033 USB Full Speed CDC 保守带宽 ~900KB/s
+MAX_FRAME_BYTES = int(USB_CDC_BW / TARGET_FPS)   # 60fps 预算 15000 B/帧
+CAPTURE_BACKEND = 'auto'                     # auto | dxcam | mss
+
+# 投屏来源选择状态（线程安全：UI 线程写、采集线程读）
+_DISPLAY_LOCK = threading.Lock()
+_selected_monitor = 1          # mss.monitors 索引: 0=全部屏幕合成, 1=主屏, 2=虚拟屏...
+_display_dirty = False
+display_capture = None         # 全局采集器，UI 下拉框与采集线程共享
+
+# 投屏源：kind='monitor' 按显示器索引抓屏；kind='window' 按窗体句柄抓窗口矩形
+_capture_source = {'kind': 'monitor', 'index': 1, 'hwnd': 0, 'title': ''}
+
+# 抗遮挡模式：开启后窗体投屏优先用 PrintWindow(不受遮挡)，全黑/失败则回退置前抓屏
+_ANTI_OCCLUSION = False
+_ANTI_LOCK = threading.Lock()
+
+# V1.48 纯歌词黑底模式：把透明歌词窗的 alpha 合成到黑底（去掉背后画面）
+_LYRICS_BLACK = False
+_LYRICS_LOCK = threading.Lock()
+
+
+def get_lyrics_black():
+    with _LYRICS_LOCK:
+        return _LYRICS_BLACK
+
+
+def set_lyrics_black(flag):
+    global _LYRICS_BLACK
+    with _LYRICS_LOCK:
+        _LYRICS_BLACK = bool(flag)
+    return _LYRICS_BLACK
+
+
+def get_anti_occlusion():
+    with _ANTI_LOCK:
+        return _ANTI_OCCLUSION
+
+
+def set_anti_occlusion(flag):
+    global _ANTI_OCCLUSION
+    with _ANTI_LOCK:
+        _ANTI_OCCLUSION = bool(flag)
+    return _ANTI_OCCLUSION
+
+
+def get_capture_source():
+    """返回当前投屏源快照（线程安全）。"""
+    with _DISPLAY_LOCK:
+        return dict(_capture_source)
+
+
+def set_capture_source(kind, index=0, hwnd=0, title=''):
+    """切换投屏源：kind='monitor'|'window'。返回实际生效的快照。"""
+    global _capture_source, _display_dirty, _selected_monitor
+    with _DISPLAY_LOCK:
+        new = {'kind': kind, 'index': int(index), 'hwnd': int(hwnd), 'title': title}
+        if new != _capture_source:
+            _capture_source = new
+            _display_dirty = True
+        if kind == 'monitor':
+            _selected_monitor = new['index']
+        return dict(_capture_source)
+
+
+def get_selected_monitor():
+    """兼容旧接口：显示器源返回 mss 索引；窗体源返回 0。"""
+    with _DISPLAY_LOCK:
+        return _capture_source['index'] if _capture_source['kind'] == 'monitor' else 0
+
+
+def set_selected_monitor(idx, total=None):
+    """兼容旧接口：切换到显示器投屏源。"""
+    global _selected_monitor, _display_dirty, _capture_source
+    with _DISPLAY_LOCK:
+        if total is not None:
+            idx = max(0, min(total - 1, int(idx)))
+        if (_capture_source['kind'] != 'monitor' or
+                idx != _capture_source['index']):
+            _capture_source = {'kind': 'monitor', 'index': idx, 'hwnd': 0, 'title': ''}
+            _selected_monitor = idx
+            _display_dirty = True
+        return idx
+
+
+def consume_display_change():
+    global _display_dirty
+    with _DISPLAY_LOCK:
+        changed = _display_dirty
+        _display_dirty = False
+        return changed
+
+
+def enumerate_monitors(mss_module=None):
+    """枚举系统显示器 -> [(index, label), ...]；index 为 mss.monitors 索引"""
+    if mss_module is None:
+        import mss as mss_module
+    with mss_module.mss() as sct:
+        mons = sct.monitors
+    out = []
+    for i, m in enumerate(mons):
+        w, h = m['width'], m['height']
+        if i == 0:
+            label = f'全部屏幕 ({w}x{h})'
+        else:
+            label = f'显示器{i} ({w}x{h}) @({m["left"]},{m["top"]})'
+        out.append((i, label))
+    return out
+
+
+# V1.48: 隐藏/工具/分层窗体识别所需常量
+WS_EX_TOOLWINDOW = 0x00000080     # 工具窗：不在任务栏/Alt-Tab 显示，但 EnumWindows 可见
+WS_EX_LAYERED    = 0x00080000     # 分层窗：eslyric 透明歌词窗的核心标志
+WS_EX_NOACTIVATE = 0x08000000     # 不激活窗：歌词悬浮窗常见
+GWL_EXSTYLE      = -20
+# 系统壳/无客户区窗口类名黑名单：这类窗口即使可见也无投屏价值
+_SYS_WINDOW_CLASSES = {
+    'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd',
+    'Button', 'Static', 'Edit', '#32768', '#32769', '#32770',
+    'MSCTFIME UI', 'IME', 'DWM', 'TooltipWindowClass',
+}
+
+
+def _win_exstyle(hwnd):
+    """读窗口扩展样式 GWL_EXSTYLE(-20)，返回无符号 32 位值。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        is64 = ctypes.sizeof(ctypes.c_void_p) == 8
+        fn = u.GetWindowLongPtrW if is64 else u.GetWindowLongW
+        fn.restype = ctypes.c_longlong if is64 else wintypes.LONG
+        fn.argtypes = [wintypes.HWND, ctypes.c_int]
+        return int(fn(hwnd, GWL_EXSTYLE)) & 0xFFFFFFFF
+    except Exception:
+        return 0
+
+
+def _win_class_name(hwnd):
+    """读窗口类名（用于无标题窗的可读标签兜底）。"""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value or ''
+    except Exception:
+        return ''
+
+
+def _win_process_name(hwnd):
+    """读窗口所属进程名（如 foobar2000.exe），用于无标题窗标签兜底。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ''
+        try:
+            import psutil
+            return psutil.Process(pid.value).name()
+        except Exception:
+            return ''
+    except Exception:
+        return ''
+
+
+def enumerate_windows(include_hidden=True):
+    """枚举可投屏窗体 -> [(hwnd, title), ...]。
+
+    V1.48 扩展：支持隐藏/工具/分层窗体（典型：foobar2000 eslyric 透明歌词窗）。
+    这类窗口特征：WS_EX_TOOLWINDOW|WS_EX_LAYERED|WS_EX_NOACTIVATE，标题为空、
+    高度偏小（歌词条常 30~70px）。旧版用「无标题直接跳过」+「高<80 判小窗」
+    两道规则把它们挡在列表外。
+
+    过滤规则：
+      1) 不可见 / 系统壳类名 / 本程序自身窗口 → 跳过
+      2) 普通窗口（有标题、非工具窗）：宽>=120 且 高>=80 → 加入
+      3) 隐藏窗（工具窗|分层窗|无标题窗）：include_hidden=True 时加入，
+         宽>=40 且 高>=20；标题用「进程名·类名」兜底，加 【透明窗】/【工具窗】
+         前缀 + hwnd 尾号区分；label 以 【 开头，供 UI 分组识别。
+      4) 同名标题去重；最多 80 个，避免下拉爆炸。
+    非 Windows 平台返回空列表。
+    """
+    if sys.platform != 'win32':
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        self_pid = os.getpid()
+        found = []
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                cls = _win_class_name(hwnd)
+                if cls in _SYS_WINDOW_CLASSES:
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == self_pid:
+                    return True
+                r = wintypes.RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    return True
+                w, h = r.right - r.left, r.bottom - r.top
+                if w <= 0 or h <= 0:
+                    return True
+
+                n = user32.GetWindowTextLengthW(hwnd)
+                title = ''
+                if n > 0:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    title = (buf.value or '').strip()
+
+                ex = _win_exstyle(hwnd)
+                is_tool = bool(ex & WS_EX_TOOLWINDOW)
+                is_layered = bool(ex & WS_EX_LAYERED)
+                is_hidden = is_tool or is_layered or (not title)
+
+                if is_hidden:
+                    if not include_hidden:
+                        return True
+                    if w < 40 or h < 20:      # 隐藏窗放宽下限，仍滤掉 1px 占位窗
+                        return True
+                    pn = _win_process_name(hwnd)
+                    parts = [p for p in (pn, cls) if p]
+                    base = title or '·'.join(parts) or '窗口'
+                    tag = ('【透明窗】' if is_layered else
+                           ('【工具窗】' if is_tool else '【无标题】'))
+                    label = f'{tag}{base} #{int(hwnd) & 0xFFFF}'
+                    found.append((int(hwnd), label))
+                else:
+                    if title == 'Program Manager' or w < 120 or h < 80:
+                        return True
+                    found.append((int(hwnd), title))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(proc_type(_cb), 0)
+    except Exception as e:
+        print(f'枚举应用窗体失败: {e}')
+        return []
+
+    seen, out = set(), []
+    for hwnd, title in found:
+        if title in seen:
+            continue
+        seen.add(title)
+        out.append((hwnd, title))
+        if len(out) >= 80:
+            break
+    return out
+
+
+def enumerate_capture_sources(mss_module=None, include_hidden=True):
+    """统一枚举投屏源 -> [(source, label), ...]。
+
+    source 为 dict(kind,index,hwnd,title,lyrics)；窗体分组前插入 source=None 的
+    分隔行，UI 选择时跳过。下拉直接显示 label。include_hidden=False 时只列普通
+    有标题窗体（旧契约，供回归测试）。
+    """
+    out = []
+    try:
+        for i, lab in enumerate_monitors(mss_module):
+            out.append(({'kind': 'monitor', 'index': i, 'hwnd': 0, 'title': lab},
+                        lab.split(' @')[0]))
+    except Exception as e:
+        print(f'枚举显示器失败: {e}')
+        out = [({'kind': 'monitor', 'index': 0, 'hwnd': 0, 'title': '全部屏幕'}, '全部屏幕'),
+               ({'kind': 'monitor', 'index': 1, 'hwnd': 0, 'title': '主屏'}, '主屏')]
+    wins = enumerate_windows(include_hidden=include_hidden)
+    if wins:
+        # V1.48: 把隐藏/工具/分层窗体单独分组，标题以 【 开头识别
+        normal = [(h, t) for h, t in wins if not t.startswith('【')]
+        hidden = [(h, t) for h, t in wins if t.startswith('【')]
+        if normal:
+            out.append((None, '── 应用窗体 ──'))
+            for hwnd, title in normal:
+                short = title if len(title) <= 36 else title[:35] + '…'
+                out.append(({'kind': 'window', 'index': 0, 'hwnd': hwnd,
+                             'title': title, 'lyrics': False}, '窗体: ' + short))
+        if hidden:
+            out.append((None, '── 透明/工具窗体 ──'))
+            for hwnd, title in hidden:
+                short = title if len(title) <= 36 else title[:35] + '…'
+                out.append(({'kind': 'window', 'index': 0, 'hwnd': hwnd,
+                             'title': title, 'lyrics': True}, short))
+    return out
+
+
+def bring_window_to_front(hwnd):
+    """选中窗体投屏时把目标窗口置前，保证按矩形抓到的是该窗体本身。"""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)       # SW_RESTORE
+        u.SetForegroundWindow(hwnd)
+        return True
+    except Exception as e:
+        print(f'窗体置前失败: {e}')
+        return False
+
+
+# ---- WGC(Windows Graphics Capture) 抗遮挡后端 ----
+# 系统级窗口捕获：直接取窗口自身合成内容，被遮挡/硬件加速窗口都不黑屏，
+# 且不需要置前、不抢焦点。依赖 windows-capture 2.0.1（Rust 绑定，约 534KB），
+# 要求 Win10 1903+ / Win11。Wine 环境无 WGC API，无法在沙箱运行，需真机验证。
+_WGC_LOCK = threading.Lock()
+_WGC_STATE = {
+    'ctrl': None,            # CaptureControl
+    'hwnd': 0,
+    'frame': None,           # 最新 numpy RGB (H,W,3)
+    'bgra': None,            # V1.48 最新 numpy BGRA (H,W,4)，供纯歌词黑底
+    'ts': 0.0,               # 最新帧时间
+    'start_ts': 0.0,
+    'error': '',
+    'fail_hwnds': set(),     # 启动失败/超时的 hwnd，避免反复重试
+}
+
+
+def wgc_stop():
+    """停止 WGC 会话并释放最新帧。"""
+    with _WGC_LOCK:
+        ctrl = _WGC_STATE['ctrl']
+        _WGC_STATE['ctrl'] = None
+        _WGC_STATE['hwnd'] = 0
+        _WGC_STATE['frame'] = None
+        _WGC_STATE['bgra'] = None
+        _WGC_STATE['ts'] = 0.0
+    if ctrl is not None:
+        try:
+            ctrl.stop()
+        except Exception:
+            pass
+
+
+def wgc_start(hwnd):
+    """启动 WGC 捕获指定 hwnd（库内部后台线程）。成功返回 True。"""
+    if sys.platform != 'win32':
+        return False
+    wgc_stop()
+    try:
+        from windows_capture import WindowsCapture
+        cap = WindowsCapture(cursor_capture=False,
+                             draw_border=False,   # Win11 可关黄框；Win10 系统强制
+                             window_hwnd=hwnd)
+
+        @cap.event
+        def on_frame_arrived(frame, control):
+            # frame.frame_buffer 为 numpy BGRA (H,W,4)；只保留最新帧
+            # V1.48: 同时缓存 BGRA 原帧，供纯歌词黑底模式按 alpha 合成
+            try:
+                bgra = np.asarray(frame.frame_buffer).copy()
+                rgb = bgra[:, :, [2, 1, 0]].copy()
+                with _WGC_LOCK:
+                    _WGC_STATE['frame'] = rgb
+                    _WGC_STATE['bgra'] = bgra
+                    _WGC_STATE['ts'] = time.time()
+            except Exception:
+                pass
+
+        @cap.event
+        def on_closed():
+            with _WGC_LOCK:
+                if _WGC_STATE['hwnd'] == hwnd:
+                    _WGC_STATE['ctrl'] = None
+
+        ctrl = cap.start_free_threaded()
+        with _WGC_LOCK:
+            _WGC_STATE['ctrl'] = ctrl
+            _WGC_STATE['hwnd'] = hwnd
+            _WGC_STATE['start_ts'] = time.time()
+            _WGC_STATE['ts'] = 0.0
+            _WGC_STATE['error'] = ''
+        print(f'WGC 抗遮挡已启动: hwnd={hwnd}')
+        return True
+    except Exception as e:
+        with _WGC_LOCK:
+            _WGC_STATE['error'] = str(e)
+        print(f'WGC 启动失败: {e}（回退 PrintWindow/置前抓屏）')
+        return False
+
+
+def wgc_get_frame(max_age=1.0):
+    """取最新 WGC 帧；超过 max_age 秒未更新视为失效返回 None。
+
+    V1.48: 歌词窗内容长期静止时 WGC 不推新帧，默认 1s 过期会把有效帧
+    作废并逼入矩形抓屏兜底（混入亮背景→白闪）。歌词模式传 max_age=30
+    复用最后一帧。
+    """
+    with _WGC_LOCK:
+        frm = _WGC_STATE['frame']
+        ts = _WGC_STATE['ts']
+    if frm is None or ts <= 0 or (time.time() - ts) > max_age:
+        return None
+    return frm
+
+
+def wgc_get_frame_bgra(max_age=1.0):
+    """V1.48 取最新 WGC BGRA 原帧（含 alpha）；超过 max_age 失效。"""
+    with _WGC_LOCK:
+        frm = _WGC_STATE['bgra']
+        ts = _WGC_STATE['ts']
+    if frm is None or ts <= 0 or (time.time() - ts) > max_age:
+        return None
+    return frm
+
+
+def compose_lyrics_black(frame):
+    """V1.48 纯歌词黑底：把含 alpha 的窗体帧合成到纯黑底，返回 numpy RGB。
+
+    输入 frame 可为 BGRA(H,W,4) 或 RGB(H,W,3)：
+      1) BGRA 且 alpha 有效（存在 0<a<250 的半透明像素，或存在 a==0 全透明像素）
+         → out = bgr * (a/255)，透明处直接归零成黑底，歌词文字原色保留。
+         这是 eslyric 这类 WS_EX_LAYERED 歌词窗的标准路径。
+      2) 其余（alpha 全 255 无效，或 RGB 三通道）
+         → 亮度阈值提取：gray>阈值保留原色，暗像素归零。
+         用于 WGC 返回已合成不透明帧、或 PrintWindow 兜底的情况。
+    局限：WGC 对分层窗的 alpha 是否保留取决于 Windows 版本；Win10 早期版本
+    可能返回已压平的不透明帧，此时走亮度阈值，深色背景可能残留弱噪点。
+    """
+    if frame is None:
+        return None
+    try:
+        arr = np.asarray(frame)
+        if arr.ndim != 3:
+            return None
+        if arr.shape[2] >= 4:
+            bgr = arr[:, :, :3]
+            a = arr[:, :, 3].astype(np.float32) / 255.0
+            # alpha 有效性：只要有透明(a<8)或半透明(8<=a<=248)像素即认为有效
+            semi_or_trans = np.any((a > 0.0) & (a < 0.98))
+            if semi_or_trans:
+                out = bgr.astype(np.float32) * a[:, :, None]
+                return np.clip(out, 0, 255).astype(np.uint8)[:, :, [2, 1, 0]]
+        # 退化路径：亮度阈值
+        rgb = arr[:, :, :3] if arr.shape[2] >= 3 else None
+        if rgb is None:
+            return None
+        gray = (rgb[:, :, 0].astype(np.float32) * 0.114 +
+                rgb[:, :, 1].astype(np.float32) * 0.587 +
+                rgb[:, :, 2].astype(np.float32) * 0.299)
+
+        # V1.48 全白背景保护：歌词窗隐藏/切换应用瞬间，矩形抓屏或已压平
+        # 的 WGC 帧会带入整片亮背景。若四角接近纯白且整体高亮占比过半，
+        # 判为「空窗/背景帧」直接输出黑底，避免整屏白闪。
+        # 用四角采样而非全局占比判定，防止白色歌词铺满小歌词窗被误伤。
+        h, w = gray.shape[:2]
+        if h > 4 and w > 4:
+            corners = (float(gray[1, 1]), float(gray[1, w - 2]),
+                       float(gray[h - 2, 1]), float(gray[h - 2, w - 2]))
+            if min(corners) > 225 and float(np.mean(gray > 215)) > 0.5:
+                return np.zeros_like(rgb)
+
+        mask = gray > 48
+        out = np.where(mask[:, :, None], rgb, 0).astype(np.uint8)
+        return out
+    except Exception as e:
+        print(f'纯歌词黑底合成失败: {e}')
+        return None
+
+
+def wgc_ensure(hwnd):
+    """确保 WGC 正在抓该 hwnd。返回 'ready' | 'pending' | 'failed'。"""
+    if sys.platform != 'win32':
+        return 'failed'
+    with _WGC_LOCK:
+        cur = _WGC_STATE['hwnd']
+        ctrl = _WGC_STATE['ctrl']
+        frm = _WGC_STATE['frame']
+        ts = _WGC_STATE['ts']
+        start_ts = _WGC_STATE['start_ts']
+        failed = hwnd in _WGC_STATE['fail_hwnds']
+    if cur == hwnd and ctrl is not None:
+        if frm is not None and ts > 0 and (time.time() - ts) <= 1.0:
+            return 'ready'
+        if time.time() - start_ts < 1.5:
+            return 'pending'      # 等 WGC 首帧，调用方跳过该帧
+        with _WGC_LOCK:
+            _WGC_STATE['fail_hwnds'].add(hwnd)
+        wgc_stop()
+        return 'failed'
+    if failed:
+        return 'failed'
+    if not wgc_start(hwnd):
+        with _WGC_LOCK:
+            _WGC_STATE['fail_hwnds'].add(hwnd)
+        return 'failed'
+    return 'pending'
+
+
+class FrameLimiter:
+    """固定周期调度，避免 sleep(0.001) 满速空转；落后时重新对齐防止雪崩"""
+    def __init__(self, fps):
+        self.interval = 1.0 / fps
+        self.next_t = time.perf_counter()
+
+    def wait(self):
+        now = time.perf_counter()
+        if self.next_t > now:
+            time.sleep(self.next_t - now)
+        else:
+            self.next_t = now
+        self.next_t += self.interval
+
+
+def to_rgb565_fast(rgb):
+    """numpy 向量化 RGB565：(r>>3)<<11 | (g>>2)<<5 | (b>>3)，输出 int 列表逐字节等价"""
+    a = np.asarray(rgb, dtype=np.uint16)
+    return (((a[:, :, 0] >> 3) << 11) |
+            ((a[:, :, 1] >> 2) << 5) |
+            (a[:, :, 2] >> 3)).ravel().tolist()
+
+
+def resize_crop(rgb, target_w, target_h, size_mode=0):
+    """缩放/裁剪到目标尺寸，与原 PIL 逻辑等价，输出 numpy RGB 数组"""
+    h, w = rgb.shape[:2]
+    im = Image.fromarray(rgb)
+    if size_mode == 0:
+        if w >= h * 2:
+            return np.asarray(im.resize((target_w, target_h))).copy()
+        nh = target_w * h // w
+        im1 = im.resize((target_w, nh))
+        y0 = (nh - target_h) // 2
+        return np.asarray(im1.crop((0, y0, target_w, y0 + target_h))).copy()
+    elif size_mode == 1:
+        if h * 2 >= w:
+            return np.asarray(im.resize((target_w, target_h))).copy()
+        nw = target_h * w // h
+        im1 = im.resize((nw, target_h))
+        x0 = (nw - target_w) // 2
+        return np.asarray(im1.crop((x0, 0, x0 + target_w, target_h))).copy()
+    return np.asarray(im.resize((target_w, target_h))).copy()
+
+
+def _is_blank(frm):
+    """判断抓到的帧是否几乎全黑。
+
+    PrintWindow 对 Chrome/视频/游戏等硬件加速窗口常返回一片黑，这是最主要的
+    失败特征；用整帧最大亮度 <=8 判定。纯黑主题但带文字的窗口 max 会很高，
+    不会误判。frm 为 None 或空数组也视为 blank。
+    """
+    if frm is None or not hasattr(frm, 'size') or frm.size == 0:
+        return True
+    try:
+        return bool(np.max(frm) <= 8)
+    except Exception:
+        return True
+
+
+class DisplayCapture:
+    """封装 mss/dxcam，支持运行时切换投屏来源（显示器/窗体/热插拔虚拟屏）"""
+    def __init__(self, backend='auto', mss_module=None):
+        self.backend = backend
+        self._mss_mod = mss_module
+        self._sct = None
+        self._dxcam = None
+        self._dxcam_mod = None
+        self._cur_output = None
+        self._setup()
+
+    def _setup(self):
+        if self._mss_mod is None:
+            import mss
+            self._mss_mod = mss
+        if self.backend in ('auto', 'dxcam'):
+            try:
+                import dxcam as dx
+                self._dxcam_mod = dx
+                self.backend = 'dxcam'
+                return
+            except Exception:
+                pass
+        self.backend = 'mss'
+        self._sct = self._mss_mod.mss()
+
+    def _ensure_dxcam(self, mss_index):
+        out = max(0, mss_index - 1)   # dxcam output_idx 比 mss 索引小 1
+        if self._cur_output != out or self._dxcam is None:
+            try:
+                self._dxcam = self._dxcam_mod.create(output_idx=out)
+                self._cur_output = out
+            except Exception as e:
+                print(f'dxcam 切换显示器失败: {e}, 回退 mss')
+                self.backend = 'mss'
+                self._sct = self._mss_mod.mss()
+
+    def grab(self, mss_index):
+        """抓取指定显示器，返回 numpy RGB (H,W,3)。索引越界自动裁剪。"""
+        if self.backend == 'dxcam':
+            self._ensure_dxcam(mss_index)
+            f = self._dxcam.grab()
+            return f if f is not None else None
+        mons = self._sct.monitors
+        idx = max(0, min(len(mons) - 1, mss_index))
+        raw = self._sct.grab(mons[idx])
+        arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(raw.height, raw.width, 4)
+        return arr[:, :, [2, 1, 0]].copy()
+
+    def refresh(self):
+        """虚拟屏热插拔后重建句柄"""
+        if self.backend == 'mss' and self._sct is not None:
+            self._sct.close()
+            self._sct = self._mss_mod.mss()
+        elif self.backend == 'dxcam':
+            self._dxcam = None
+            self._cur_output = None
+
+    def _ensure_mss(self):
+        """dxcam 模式下也准备一个 mss 实例，供按窗口矩形抓屏使用。"""
+        if self._sct is None:
+            self._sct = self._mss_mod.mss()
+        return self._sct
+
+    def _window_rect(self, hwnd):
+        """取窗体在屏幕上的矩形 -> (left, top, width, height)；失败返回 None。"""
+        if sys.platform != 'win32':
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            r = wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                return None
+            w, h = r.right - r.left, r.bottom - r.top
+            if w <= 0 or h <= 0:
+                return None
+            return r.left, r.top, w, h
+        except Exception:
+            return None
+
+    def grab_rect(self, rect):
+        """按屏幕矩形抓图 -> numpy RGB (H,W,3)。负坐标(副屏在左)由 mss 原生支持。"""
+        left, top, w, h = rect
+        region = {'left': int(left), 'top': int(top),
+                  'width': int(w), 'height': int(h)}
+        raw = self._ensure_mss().grab(region)
+        arr = np.frombuffer(raw.bgra, dtype=np.uint8).reshape(raw.height, raw.width, 4)
+        return arr[:, :, [2, 1, 0]].copy()
+
+    def _grab_printwindow(self, hwnd):
+        """用 PrintWindow(PW_RENDERFULLCONTENT) 抓窗体自身内容，不受遮挡影响。
+
+        流程：GetWindowDC → 兼容 DC + 兼容位图 → PrintWindow → GetBitmapBits。
+        对硬件加速窗口(Chrome/视频/游戏)可能返回全黑，由 grab_window 检测后回退。
+        返回 numpy RGB (H,W,3)，失败返回 None。
+        """
+        if sys.platform != 'win32':
+            return None
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            gdi = ctypes.windll.gdi32
+            rect = self._window_rect(hwnd)
+            if rect is None:
+                return None
+            _l, _t, w, h = rect
+            hdc = u.GetWindowDC(hwnd)
+            if not hdc:
+                return None
+            memdc = gdi.CreateCompatibleDC(hdc)
+            bmp = gdi.CreateCompatibleBitmap(hdc, w, h)
+            old_bmp = gdi.SelectObject(memdc, bmp)
+            try:
+                if not u.PrintWindow(hwnd, memdc, 2):   # 2 = PW_RENDERFULLCONTENT
+                    return None
+                stride = ((w * 32 + 31) // 32) * 4     # GDI 位图行按 DWORD 对齐
+                buf = ctypes.create_string_buffer(stride * h)
+                if not gdi.GetBitmapBits(bmp, stride * h, buf):
+                    return None
+                arr = np.frombuffer(buf.raw, dtype=np.uint8).reshape(h, stride // 4, 4)
+                return arr[:, :w, [2, 1, 0]].copy()    # BGRA -> RGB
+            finally:
+                gdi.SelectObject(memdc, old_bmp)
+                gdi.DeleteObject(bmp)
+                gdi.DeleteDC(memdc)
+                u.ReleaseDC(hwnd, hdc)
+        except Exception as e:
+            print(f'PrintWindow 抓窗失败: {e}')
+            return None
+
+    @staticmethod
+    def _black_frame():
+        """V1.48 歌词窗隐藏/抓不到时的稳定全黑帧(160×80 RGB)。
+
+        LCD 显示干净黑底，避免矩形抓屏把背后亮画面投成白闪。
+        """
+        return np.zeros((80, 160, 3), dtype=np.uint8)
+
+    def grab_window(self, hwnd, anti_occlusion=False, lyrics_black=False):
+        """抓取指定窗体内容 -> numpy RGB；窗体已关闭/失效返回 None。
+
+        anti_occlusion=False(默认)：按矩形抓屏(选中时已置前一次)，与旧版一致。
+        anti_occlusion=True(普通窗体)：三级降级链
+            1) WGC：系统级捕获，不受遮挡、不抢焦点、硬件加速也不黑屏。
+            2) PrintWindow：WGC 首帧未到/不可用时顶上；全黑/失败则拉黑该 hwnd。
+            3) 置前 + 矩形抓屏：最后兜底，仅前两级都失败时发生。
+
+        lyrics_black=True(V1.48 歌词专用路径)：歌词窗是 WS_EX_LAYERED 透明悬浮窗，
+            **绝不置前、绝不矩形抓屏**——置前会抢焦点、破坏 eslyric「切换应用
+            自动隐藏歌词」的正常行为；矩形抓屏必然混入背后亮画面→白闪。路径：
+              1) 窗口不可见/最小化 → 直接返回全黑帧（干净黑底，不闪）
+              2) WGC BGRA(含 alpha，过期放宽 30s) → alpha 合成到黑底
+              3) PrintWindow(不抢焦点，节流 0.5s) → 合成；失败也返回黑底
+        """
+        if sys.platform != 'win32' or not hwnd:
+            return None
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            if not u.IsWindow(hwnd):
+                return None
+
+            # ---------- V1.48 歌词黑底专用路径 ----------
+            if lyrics_black:
+                # 隐藏/最小化：直接给黑底，绝不 ShowWindow/置前唤醒
+                if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+                    return self._black_frame()
+                # 1) WGC：保留 alpha；歌词静止不推帧，过期放宽到 30s
+                if wgc_ensure(hwnd) == 'ready':
+                    bgra = wgc_get_frame_bgra(max_age=30.0)
+                    if bgra is not None:
+                        composed = compose_lyrics_black(bgra)
+                        if composed is not None:
+                            return composed
+                    frm = wgc_get_frame(max_age=30.0)
+                    if frm is not None:
+                        composed = compose_lyrics_black(frm)
+                        if composed is not None:
+                            return composed
+                # 2) PrintWindow：不抢焦点；失败按 0.5s 节流重试（歌词窗会恢复）
+                now = time.time()
+                if now - self.__dict__.get('_lyrics_pw_ts', 0.0) >= 0.5:
+                    self._lyrics_pw_ts = now
+                    frm = self._grab_printwindow(hwnd)
+                    if frm is not None and not _is_blank(frm):
+                        composed = compose_lyrics_black(frm)
+                        if composed is not None:
+                            return composed
+                # 3) 都拿不到：稳定黑底，绝不置前/矩形抓屏
+                return self._black_frame()
+
+            # ---------- 普通窗体路径（原逻辑）----------
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)       # SW_RESTORE
+                time.sleep(0.08)
+
+            if anti_occlusion:
+                # 1) WGC：系统级捕获，被遮挡也不影响，且不抢焦点
+                if wgc_ensure(hwnd) == 'ready':
+                    frm = wgc_get_frame()
+                    if frm is not None:
+                        return frm
+                # 2) PrintWindow：WGC 首帧未到/不可用时顶上
+                blacklist = self.__dict__.setdefault('_pw_blacklist', set())
+                if hwnd not in blacklist:
+                    frm = self._grab_printwindow(hwnd)
+                    if frm is not None and not _is_blank(frm):
+                        return frm
+                    blacklist.add(hwnd)
+                    print(f'窗体 {hwnd} 不支持 PrintWindow(全黑/失败)，回退为置前抓屏')
+                # 3) 兜底：每帧置前 + 矩形抓屏
+                bring_window_to_front(hwnd)
+
+            rect = self._window_rect(hwnd)
+            if rect is None:
+                return None
+            return self.grab_rect(rect)
+        except Exception as e:
+            print(f'抓取窗体失败: {e}')
+            return None
+
+
+def init_display_capture(backend='auto'):
+    global display_capture
+    with _DISPLAY_INIT_LOCK:
+        if display_capture is None:
+            display_capture = DisplayCapture(backend=backend)
+    return display_capture
+
+
+def refresh_monitor_list():
+    """UI 刷新按钮：重新枚举并重建采集句柄，保持当前选择合法"""
+    if display_capture is None:
+        return enumerate_monitors()
+    opts = enumerate_monitors(display_capture._mss_mod)
+    display_capture.refresh()
+    cur = get_selected_monitor()
+    if cur >= len(opts):
+        set_selected_monitor(0, total=len(opts))
+    return opts
+
+
+def capture_loop_60fps():
+    """最终截图线程：60fps 精确调度 + 投屏来源可选 + numpy 向量化 + 原差量压缩。
+
+       处理链路与原字节码逐字节等价，仅"抓哪块屏"和"调度节奏"改变。"""
+    global G_screnn0, G_screnn1, G_screnn0_OK, G_screnn1_OK
+    global size_USE_X1, size_USE_Y1
+    print('截图线程创建成功(60fps + 显示器/窗体投屏模式)')
+    init_display_capture(CAPTURE_BACKEND)
+    limiter = FrameLimiter(TARGET_FPS)
+    cur_fps = TARGET_FPS
+    last_src = get_capture_source()
+    _slow_warn_n = [0]   # 单帧超时警告去抖：前3次全打，之后每50次1条，避免刷屏淹没诊断日志
+    _win_missing_n = [0] # 目标窗体失效提示去抖：每100帧1条，避免刷屏
+
+    while not _CAPTURE_STOP.is_set():
+        limiter.wait()
+        if _CAPTURE_STOP.is_set():
+            break
+
+        src = get_capture_source()
+        if src != last_src:
+            last_src = src
+            if src['kind'] == 'window':
+                print(f'投屏源切换为应用窗体: {src["title"]}')
+            else:
+                print(f'投屏源切换为显示器索引 {src["index"]}')
+
+        if G_screnn0_OK or G_screnn1_OK:
+            continue   # 双缓冲都满：发送端未取走，背压跳过
+
+        t0 = time.perf_counter()
+        try:
+            if src['kind'] == 'window':
+                frm = display_capture.grab_window(src['hwnd'],
+                                                  get_anti_occlusion(),
+                                                  get_lyrics_black())
+                if frm is None:
+                    if _win_missing_n[0] % 100 == 0:
+                        print(f'目标窗体「{src["title"]}」已关闭或不可见，请点「刷新」重新选择')
+                    _win_missing_n[0] += 1
+                    continue
+                _win_missing_n[0] = 0
+            else:
+                frm = display_capture.grab(src['index'])
+        except Exception as e:
+            print(f'抓屏失败: {e}')
+            continue
+        if frm is None:
+            continue
+
+        small = resize_crop(frm, 160, 80, size_mode=0)
+        size_USE_X1 = 160
+        size_USE_Y1 = 80
+        hex_16RGB = to_rgb565_fast(small)
+
+        if G_screnn0_OK == 0:
+            frame_data = Screen_Date_Process(hex_16RGB)
+            G_screnn0 = frame_data
+            G_screnn0_OK = 1
+        elif G_screnn1_OK == 0:
+            frame_data = Screen_Date_Process(hex_16RGB)
+            G_screnn1 = frame_data
+            G_screnn1_OK = 1
+        else:
+            continue
+
+        dt = (time.perf_counter() - t0) * 1000
+        if dt > FRAME_INTERVAL * 1000:
+            _slow_warn_n[0] += 1
+            if _slow_warn_n[0] <= 3 or _slow_warn_n[0] % 50 == 0:
+                print(f'警告: 单帧处理 {dt:.1f}ms 超出 {FRAME_INTERVAL*1000:.1f}ms 预算'
+                      f'(第{_slow_warn_n[0]}次, 已去抖)')
+
+        # 自适应带宽保护：帧长 * fps <= USB_CDC_BW
+        if len(frame_data) > MAX_FRAME_BYTES:
+            safe_fps = max(5, int(USB_CDC_BW / len(frame_data)))
+            if safe_fps < cur_fps:
+                cur_fps = safe_fps
+                limiter.interval = 1.0 / cur_fps
+                print(f'带宽保护: 帧长{len(frame_data)}B, 降帧至{cur_fps}fps')
+        elif cur_fps < TARGET_FPS and len(frame_data) < MAX_FRAME_BYTES * 0.8:
+            cur_fps = min(TARGET_FPS, cur_fps + 1)
+            limiter.interval = 1.0 / cur_fps
+
+
+# ---- Get_Photo_Path1 ----
+def Get_Photo_Path1():
+    global photo_path1
+    photo_path1 = tk.filedialog.askopenfilename(title = '选择文件', filetypes = [
+        ('Image file', '*.jpg'),
+        ('Image file', '*.jpeg'),
+        ('Image file', '*.png'),
+        ('Image file', '*.bmp')])
+    Label3.config(text = photo_path1[-20:])
+
+
+# ---- Get_Photo_Path2 ----
+def Get_Photo_Path2():
+    global photo_path2
+    photo_path2 = tk.filedialog.askopenfilename(title = '选择文件', filetypes = [
+        ('Bin file', '*.bin')])
+    Label4.config(text = photo_path2[-20:])
+    photo_path2 = photo_path2[:-4]
+
+
+# ---- Get_Photo_Path3 ----
+def Get_Photo_Path3():
+    global photo_path3
+    photo_path3 = tk.filedialog.askopenfilename(title = '选择文件', filetypes = [
+        ('Image file', '*.jpg'),
+        ('Image file', '*.jpeg'),
+        ('Image file', '*.png'),
+        ('Image file', '*.bmp')])
+    Label5.config(text = photo_path3[-20:])
+
+
+# ---- Get_Photo_Path4 ----
+def Get_Photo_Path4():
+    global photo_path4
+    photo_path4 = tk.filedialog.askopenfilename(title = '选择文件', filetypes = [
+        ('Image file', '*.jpg'),
+        ('Image file', '*.jpeg'),
+        ('Image file', '*.png'),
+        ('Image file', '*.bmp')])
+    Label6.config(text = photo_path4[-20:])
+
+
+# ---- Writet_Photo_Path1 ----
+def Writet_Photo_Path1():
+    global Img_data_use, write_path1
+    if write_path1 == 0:
+        Text1.delete('1.0', END)
+        Text1.insert(END, '图像格式转换...\n')
+        im1 = Image.open(photo_path1)
+        if im1.width >= im1.height * 2:
+            im2 = im1.resize((int(80 * im1.width / im1.height), 80))
+            Img_m = int(im2.width / 2)
+            box = (Img_m - 80, 0, Img_m + 80, 80)
+            im2 = im2.crop(box)
+        else:
+            im2 = im1.resize((160, int(160 * im1.height / im1.width)))
+            Img_m = int(im2.height / 2)
+            box = (0, Img_m - 40, 160, Img_m + 40)
+            im2 = im2.crop(box)
+        im2 = im2.convert('RGB')
+        Img_data_use = bytearray()
+        for y in range(0, 80):
+            for x in range(0, 160):
+                (r, g, b) = im2.getpixel((x, y))
+                Img_data_use.append((r >> 3) << 3 | g >> 5)
+                Img_data_use.append((g % 32 >> 2) << 5 | b >> 3)
+    write_path1 = 1
+    return None
+
+
+# ---- Writet_Photo_Path2 ----
+def Writet_Photo_Path2():
+    global write_path2
+    if write_path2 == 0:
+        write_path2 = 1
+        Text1.delete('1.0', END)
+        Text1.insert(END, '准备烧写Flash固件...\n')
+        return None
+
+
+# ---- Writet_Photo_Path3 ----
+def Writet_Photo_Path3():
+    global Img_data_use, write_path3
+    if write_path3 == 0:
+        Text1.delete('1.0', END)
+        Text1.insert(END, '图像格式转换...\n')
+        im1 = Image.open(photo_path3)
+        if im1.width >= im1.height * 2:
+            im2 = im1.resize((int(80 * im1.width / im1.height), 80))
+            Img_m = int(im2.width / 2)
+            box = (Img_m - 80, 0, Img_m + 80, 80)
+            im2 = im2.crop(box)
+        else:
+            im2 = im1.resize((160, int(160 * im1.height / im1.width)))
+            Img_m = int(im2.height / 2)
+            box = (0, Img_m - 40, 160, Img_m + 40)
+            im2 = im2.crop(box)
+        im2 = im2.convert('RGB')
+        Img_data_use = bytearray()
+        for y in range(0, 80):
+            for x in range(0, 160):
+                (r, g, b) = im2.getpixel((x, y))
+                Img_data_use.append((r >> 3) << 3 | g >> 5)
+                Img_data_use.append((g % 32 >> 2) << 5 | b >> 3)
+    write_path3 = 1
+    return None
+
+
+# ---- Writet_Photo_Path4 ----
+def Writet_Photo_Path4():
+    global Img_data_use, write_path4
+    if write_path4 == 0:
+        Text1.delete('1.0', END)
+        Text1.insert(END, '动图格式转换中...\n')
+        time.sleep(0.1)
+        Path_use = photo_path4
+        if Path_use[-4] == '.':
+            write_path4 = Path_use[-4:]
+            Path_use = Path_use[:-5]
+        elif Path_use[-5] == '.':
+            write_path4 = Path_use[-5:]
+            Path_use = Path_use[:-6]
+        else:
+            Text1.insert(END, '动图名称不符合要求！\n')
+        Img_data_use = bytearray()
+        u_time = time.time()
+        for i in range(0, 36):
+            im1 = Image.open(Path_use + str(i) + write_path4)
+            if im1.width >= im1.height * 2:
+                im2 = im1.resize((int(80 * im1.width / im1.height), 80))
+                Img_m = int(im2.width / 2)
+                box = (Img_m - 80, 0, Img_m + 80, 80)
+                im2 = im2.crop(box)
+            else:
+                im2 = im1.resize((160, int(160 * im1.height / im1.width)))
+                Img_m = int(im2.height / 2)
+                box = (0, Img_m - 40, 160, Img_m + 40)
+                im2 = im2.crop(box)
+            im2 = im2.convert('RGB')
+            for y in range(0, 80):
+                for x in range(0, 160):
+                    (r, g, b) = im2.getpixel((x, y))
+                    Img_data_use.append((r >> 3) << 3 | g >> 5)
+                    Img_data_use.append((g % 32 >> 2) << 5 | b >> 3)
+    u_time = time.time() - u_time
+    u_time = int(u_time * 1000)
+    Text1.insert(END, '转换完成,耗时' + str(u_time) + 'ms\n')
+    write_path4 = 1
+    return None
+
+
+# ---- V1.48: 资源路径（兼容 onefile 解压目录 _MEIPASS 与源码同目录）----
+def _res_path(filename):
+    import os as _os
+    base = getattr(sys, '_MEIPASS', None)
+    if base and _os.path.exists(_os.path.join(base, filename)):
+        return _os.path.join(base, filename)
+    return filename   # 回退到当前工作目录（源码运行时）
+
+
+# ---- V1.48: PC状态底图行 —— 选择 / 烧写 / 恢复原图（与背景/固件/相册/动图行结构一致）----
+def Get_BG_custom():
+    """选择 PC 状态图 bin：只记录路径并显示，不烧写。点「烧写」才排队。"""
+    global bg_file, bg_path
+    import os as _os
+    _p = tk.filedialog.askopenfilename(
+        title='选择PC状态图 (160×80 单色 bin, 1600字节)',
+        filetypes=[('底图 bin', '*.bin'), ('所有文件', '*.*')])
+    if not _p:
+        return None
+    if not _os.path.exists(_p):
+        return None
+    _size = _os.path.getsize(_p)
+    if _size < 1600:
+        Text1.insert(END, '错误: bin 只有 %d 字节, 底图需 >= 1600 字节(160×80 单色)\n' % _size)
+        return None
+    bg_file = _os.path.splitext(_os.path.basename(_p))[0]
+    bg_path = _p
+    # 与 Get_Photo_Path1~4 一致：在路径 Label7 显示末尾 20 字符
+    if Label7 is not None:
+        ui_call(lambda: Label7.config(text=bg_path[-20:]))
+    Text1.insert(END, '已选择PC状态图: ' + bg_path + ' (%d B), 点「烧写」生效\n' % _size)
+    return None
+
+
+def Writet_BG_selected():
+    """烧写选中的 PC 状态图 bin 到 4038 页（手动，不可逆）。"""
+    global write_bg_flag, bg_file, bg_path
+    import os as _os
+    if write_bg_flag == 1:
+        Text1.insert(END, '提示: 上一次底图烧写尚未完成, 请稍候\n')
+        return None
+    if not bg_path or not _os.path.exists(bg_path):
+        Text1.insert(END, '错误: 请先点「选择PC状态图」选中一个 bin 文件\n')
+        return None
+    _size = _os.path.getsize(bg_path)
+    if _size < 1600:
+        Text1.insert(END, '错误: bin 只有 %d 字节, 需 >= 1600 字节\n' % _size)
+        return None
+    bg_file = _os.path.splitext(_os.path.basename(bg_path))[0]
+    write_bg_flag = 1
+    Text1.insert(END, '警告: 烧写底图不可逆! 已排队 ' + bg_file + ' -> 4038页\n')
+    return None
+
+
+def Restore_BG_original():
+    """恢复原图：把内置『默认底图.bin』排队烧到 4038 页（手动，不可逆）。"""
+    global write_bg_flag, bg_file, bg_path
+    import os as _os
+    if write_bg_flag == 1:
+        Text1.insert(END, '提示: 上一次底图烧写尚未完成, 请稍候\n')
+        return None
+    _p = _res_path('默认底图.bin')
+    if not _os.path.exists(_p):
+        Text1.insert(END, '错误: 未找到内置 默认底图.bin, 无法恢复原图\n')
+        return None
+    bg_file = '默认底图'
+    bg_path = _p
+    write_bg_flag = 1
+    if Label7 is not None:
+        ui_call(lambda: Label7.config(text=bg_path[-20:]))
+    Text1.insert(END, '警告: 恢复原图不可逆! 已排队 默认底图.bin -> 4038页\n')
+    return None
+
+
+# ---- V1.48: 电子时钟控制回调 ----
+def Set_show_seconds(on):
+    """复选框联动：是否显示秒。on=True/False。"""
+    global SHOW_SECONDS, State_change
+    SHOW_SECONDS = bool(on)
+    State_change = 1        # 切换后强制重绘时钟，清掉旧的一行/角落残留
+    return None
+
+
+def _scan_font_files():
+    """扫描本机字体文件，返回 {别名(小写): 文件路径}。
+
+    Windows: 注册表显示名优先，再补 C:\\Windows\\Fonts 与
+             %LOCALAPPDATA%\\Microsoft\\Windows\\Fonts 目录扫描。
+    其他平台: 扫描 /usr/share/fonts 等常见字体目录。
+    别名同时收录注册表显示名与文件名(去扩展名)，
+    以便和 tkinter.font.families() 尽量一一对应。
+    V1.48 性能：不做逐文件 PIL 解析，避免枚举卡顿。
+    """
+    alias = {}
+    if sys.platform == 'win32':
+        windir = os.environ.get('WINDIR', r'C:\Windows')
+        fontdir = os.path.join(windir, 'Fonts')
+        dirs = [fontdir]
+        lad = os.environ.get('LOCALAPPDATA')
+        if lad:
+            dirs.append(os.path.join(lad, 'Microsoft', 'Windows', 'Fonts'))
+        try:
+            import winreg
+            roots = (
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'),
+                (winreg.HKEY_CURRENT_USER,
+                 r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'),
+            )
+            for hive, sub in roots:
+                try:
+                    key = winreg.OpenKey(hive, sub)
+                except Exception:
+                    continue
+                i = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(key, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if not isinstance(value, str) or not value:
+                        continue
+                    p = value if ('\\' in value or '/' in value) else os.path.join(fontdir, value)
+                    clean = name.rsplit('(', 1)[0].strip()
+                    if clean:
+                        alias.setdefault(clean.lower(), p)
+                    alias.setdefault(name.lower(), p)
+                    base = os.path.splitext(os.path.basename(value))[0].lower()
+                    if base:
+                        alias.setdefault(base, p)
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    else:
+        dirs = ['/usr/share/fonts', '/usr/local/share/fonts',
+                os.path.expanduser('~/.fonts'), os.path.expanduser('~/.local/share/fonts')]
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in files:
+                if not fn.lower().endswith(('.ttf', '.otf', '.ttc')):
+                    continue
+                p = os.path.join(root, fn)
+                # V1.48 性能：不逐个 PIL getname（每个字体文件都要打开解析，
+                # 几百个字体时枚举会卡数秒）。族名以注册表显示名 + 文件名为准，
+                # 规范族名由 tkinter.font.families() 提供（Tk 已加载，零开销）。
+                alias.setdefault(os.path.splitext(fn)[0].lower(), p)
+    return alias
+
+
+def _build_font_items():
+    """枚举本机所有字体族 -> [(族名, 字体文件路径)]。
+
+    族名来自 tkinter.font.families()（Tk 已注册的系统字体，Windows 上
+    即"本机所有字体"）；路径来自 _scan_font_files() 的目录/注册表扫描。
+    下拉列表每个选项用对应族名直接渲染 "1234567890"。
+    """
+    import re as _re
+    import tkinter.font as _tkfont
+    alias = _scan_font_files()
+
+    def _norm(s):
+        return _re.sub(r'[\s\-_]', '', s.lower())
+
+    items, seen = [], set()
+    try:
+        families = list(_tkfont.families())
+    except Exception:
+        families = []
+    for fam in families:
+        key = fam.strip()
+        nk = _norm(key)
+        if not nk or nk in seen:
+            continue
+        seen.add(nk)
+        p = alias.get(key.lower())
+        if not p:
+            for a, ap in alias.items():
+                if _norm(a) == nk:
+                    p = ap
+                    break
+        items.append((key, p or ''))
+    # 补充: PIL 扫到但 Tk 未列出的字体（.ttc 集合内其他字体等），按路径去重
+    known_paths = set(p for _, p in items)
+    for a, p in alias.items():
+        nk = _norm(a)
+        if nk in seen or (p and p in known_paths):
+            continue
+        seen.add(nk)
+        items.append((a, p))
+        if p:
+            known_paths.add(p)
+    return items
+
+
+def Set_clock_font(family, path):
+    """字体下拉选中：记录族名与文件路径，仅记录、不烧写。"""
+    global font_path, font_family
+    font_family = family
+    font_path = path
+    if Label8 is not None:
+        ui_call(lambda: Label8.config(text=family))
+    Text1.insert(END, '已选择字体: %s (%s)\n' %
+                 (family, path if path else '未找到字体文件'))
+    if path:
+        Text1.insert(END, '点「烧写」将生成 三段式时钟字库(32×64/24×40/16×27)并写入 3651~3798 页\n')
+    else:
+        Text1.insert(END, '警告: 该字体未找到本地字体文件, 无法生成字库, 请换一个字体\n')
+    return None
+
+
+def gen_ascii_font_bin(font_file, size=56):
+    """V1.48：按"字模尺寸 = 显示尺寸"生成三段点阵，既根治缩放变形又区分两种字号。
+
+    依据 MSU2 开发指南第 22 章原文：
+        "参数里面的图片的宽度和高度必须和所存储的单色图片的宽度和高度保持一致，
+         否则将无法正确显示"
+    即 LCD_Photo_wb_MIX 根本没有缩放能力。此前版本把 32×64 字模按 18×36/12×24
+    显示，设备按错误宽度解读位图 → 字形错位、"缩在一起"。
+
+    本函数生成三段字模，字模尺寸与各自的显示尺寸严格 1:1：
+      段 A（页 0~127）  ：ASCII 0~127 的 32×64 字模 → 不显示秒时的原生大字
+                          (LCD_ASCII_32X64_MIX 按 3651+ord(ch) 寻址)
+      段 B（页 128~137）：数字 '0'~'9' 的 24×40 字模 → 显示秒时的时/分（大字）
+      段 C（页 138~147）：数字 '0'~'9' 的 16×27 字模 → 秒（宽高均为时分的 2/3）
+    每段每字符占满一个 256B 页（有效点阵在前，余下补 0）。返回 148*256=37888B。
+    显示秒时同屏两种字号(24×40 时/分 + 16×27 秒)；不显示秒时整体 32×64 大字。
+    """
+    from PIL import ImageFont, ImageDraw
+    out = bytearray()
+    probe = Image.new('L', (1, 1), 0)
+    pd = ImageDraw.Draw(probe)
+    # 沿用 V1.37 修复：强制 BASIC 布局绕开新版 Pillow 的 raqm_layout() failed
+    _BASIC = ImageFont.Layout.BASIC
+
+    def _render(ch, w, h, cur):
+        """把单字符渲染成 w×h 单色点阵（w 为 8 的整数倍），返回 w*h/8 字节。"""
+        img = Image.new('L', (w, h), 0)          # 0=黑底, 255=白字
+        draw = ImageDraw.Draw(img)
+        try:
+            fnt = ImageFont.truetype(font_file, cur, layout_engine=_BASIC)
+            try:
+                box = pd.textbbox((0, 0), ch, font=fnt)
+                gw, gh = box[2] - box[0], box[3] - box[1]
+                # 自适应：字号超出画布则等比缩小，避免字形被裁成竖条
+                if gw > w - 2 or gh > h - 2:
+                    scale = min((w - 2) / max(gw, 1), (h - 2) / max(gh, 1))
+                    cur = max(6, int(cur * scale))
+                    fnt = ImageFont.truetype(font_file, cur, layout_engine=_BASIC)
+                    box = pd.textbbox((0, 0), ch, font=fnt)
+                    gw, gh = box[2] - box[0], box[3] - box[1]
+                x = (w - gw) // 2 - box[0]
+                y = (h - gh) // 2 - box[1]
+            except Exception:
+                x, y = 0, 0
+            draw.text((x, y), ch, font=fnt, fill=255, layout_engine=_BASIC)
+        except Exception as e:
+            print('[字库] 字符 %r 渲染失败, 留空: %s' % (ch, e))
+        px = img.load()
+        data = bytearray()
+        # 水平扫描 MSB-first：每行 w bit = w/8 字节，bit7 为最左像素
+        for row in range(h):
+            for byte_i in range(w // 8):
+                b = 0
+                for bit in range(8):
+                    if px[byte_i * 8 + bit, row] > 128:
+                        b |= (1 << (7 - bit))
+                data.append(b)
+        return data
+
+    def _append_page(data):
+        out.extend(data)
+        out.extend(bytes(256 - len(data)))        # 页内余下补 0，凑满 256B
+
+    # --- 段 A：ASCII 0~127 → 32×64 字模（不显示秒时的原生大字） ---
+    for code in range(128):
+        if code < 32 or code == 127:              # 控制字符无字形，留空
+            _append_page(bytearray())
+            continue
+        _append_page(_render(chr(code), 32, 64, size))
+
+    # --- 段 B：数字 0~9 → 24×40 字模（显示秒时的时/分，大字） ---
+    for d in range(10):
+        _append_page(_render(str(d), 24, 40, size))
+
+    # --- 段 C：数字 0~9 → 16×27 字模（秒，宽高均为时分的 2/3） ---
+    for d in range(10):
+        _append_page(_render(str(d), 16, 27, size))
+
+    return out
+
+
+def Writet_clock_font():
+    """联动烧写：选中字体 → 即时生成 三段式时钟字库(32×64/24×40/16×27) → 排队写 Flash 3651~3798 页。"""
+    global font_bin_data, write_font_flag
+    import os as _os
+    if write_font_flag == 1:
+        Text1.insert(END, '提示: 上一次字库烧写尚未完成, 请稍候\n')
+        return None
+    if not font_path:
+        Text1.insert(END, '错误: 请先从「字体」下拉列表中选择一个字体\n')
+        return None
+    if not _os.path.exists(font_path):
+        Text1.insert(END, '错误: 字体文件不存在: %s\n' % font_path)
+        return None
+    Text1.insert(END, '正在生成 三段式时钟字库(32×64/24×40/16×27)...\n')
+    try:
+        font_bin_data = gen_ascii_font_bin(font_path)
+    except Exception as e:
+        Text1.insert(END, '字库生成失败: %s\n' % str(e))
+        return None
+    write_font_flag = 1
+    Text1.insert(END, '警告: 字库烧写不可逆! 已排队 -> 3651~3798页 (电子时钟数字将换字体)\n')
+    return None
+
+
+# ---- Page_UP ----
+def Page_UP():
+    global State_change, State_machine
+    State_machine = State_machine + 1
+    State_change = 1
+    if State_machine > 5:
+        State_machine = 0
+        return None
+
+
+# ---- Page_Down ----
+def Page_Down():
+    global State_change, State_machine
+    State_machine = State_machine - 1
+    State_change = 1
+    if State_machine < 0:
+        State_machine = 5
+        return None
+
+
+# ---- LCD_Change ----
+def LCD_Change():
+    global LCD_Change_use
+    LCD_Change_use = LCD_Change_use + 1
+    if LCD_Change_use > 1:
+        LCD_Change_use = 0
+        return None
+
+
+# ---- 串口容错辅助 ----
+def _ser_fail(tag, e):
+    """记录一次串口失败。关键：绝不 close 句柄、绝不立刻置 Device_State=0。
+
+    真机日志证明：切换显示模式时设备端 USB CDC 会瞬时无响应，
+    pyserial 抛 ClearCommError(PermissionError 13)；旧代码立即 close()
+    让句柄永久失效，随后上百次 OSError(9)/PortNotOpenError 是灾难放大。
+    这里只累加连续失败计数，成功读写时由 _ser_ok() 清零。
+    """
+    global Device_State
+    _SER_FAIL_STREAK[0] += 1
+    _SER_LOG_COUNT[0] += 1
+    # 日志去抖：前 3 次每次都打，之后每 25 次打一次，避免刷屏
+    if _SER_LOG_COUNT[0] <= 3 or _SER_LOG_COUNT[0] % 25 == 0:
+        try:
+            _port = getattr(ser, 'name', _SER_LAST_PORT[0] or '?')
+        except Exception:
+            _port = _SER_LAST_PORT[0] or '?'
+        print('[串口容错] %s连续失败%d次 port=%s %s: %s' % (
+            tag, _SER_FAIL_STREAK[0], _port, type(e).__name__, e))
+    if _SER_FAIL_STREAK[0] >= _SER_RECONN_THRESHOLD:
+        _ser_try_reconnect()
+
+
+def _ser_ok():
+    """一次成功读写：清零连续失败计数。"""
+    if _SER_FAIL_STREAK[0]:
+        _SER_FAIL_STREAK[0] = 0
+        _SER_LOG_COUNT[0] = 0
+
+
+def _ser_try_reconnect():
+    """连续失败达阈值：尝试重新打开同一 COM 口，恢复链路。
+
+    不重新走完整 Get_MSN_Device（那会清空 UI/元数据、重复初始化），
+    只重建串口对象并握手。失败则退回 Device_State=0 让主循环重新枚举。
+    """
+    global ser, Device_State
+    _port = _SER_LAST_PORT[0]
+    if not _port:
+        Device_State = 0
+        return False
+    try:
+        try:
+            if ser is not None:
+                ser.close()
+        except Exception:
+            pass
+        time.sleep(0.15)
+        ser = serial.Serial(_port, 19200, timeout=2)
+        time.sleep(0.25)
+        # 重新握手 \0MSNCN
+        _h = (0).to_bytes(1, byteorder='little') + b'MSNCN'
+        ser.write(_h)
+        time.sleep(0.25)
+        _recv = ser.read(ser.in_waiting)
+        _SER_FAIL_STREAK[0] = 0
+        _SER_LOG_COUNT[0] = 0
+        print('[串口容错] 自动重连成功 port=%s 握手响应=%r' % (_port, _recv))
+        return True
+    except Exception as _e:
+        print('[串口容错] 自动重连失败 port=%s %s: %s，退回重新枚举' % (
+            _port, type(_e).__name__, _e))
+        Device_State = 0
+        _SER_FAIL_STREAK[0] = 0
+        return False
+
+
+# ---- SER_Write ----
+def SER_Write(Data_U0):
+    try:
+        ser.write(Data_U0)
+        _ser_ok()
+        return None
+    except Exception as _e:
+        _ser_fail('SER_Write', _e)
+        return None
+
+
+# ---- SER_Read ----
+def SER_Read():
+    try:
+        Data_U1 = ser.read(ser.in_waiting)
+        _ser_ok()
+        return Data_U1
+    except Exception as _e:
+        _ser_fail('SER_Read', _e)
+        return 0
+
+
+def _lcd_ack_check(hex_use):
+    """LCD 命令：写串口 + 回读校验（V1.48 关键修复）。
+
+    【根因】V1.17 把 10 个 LCD 函数的 "SER_Write → sleep(1ms) → SER_Read
+    → 校验" 抽成本函数时，误把 SER_Write 漏掉，导致这 10 条命令全部
+    只构造字节、从不发送：
+      - LCD_Photo / LCD_ADD / LCD_State(显示方向) / LCD_Photo_wb /
+        LCD_ASCII_32X64 / LCD_GB2312_16X16 / *_MIX / LCD_Color_set
+    原始字节码核对：每个函数均 SER_Write=1, SER_Read=1（黄金基准）。
+    现象解释：状态切换看似生效，是因为 LCD_Photo_wb 先调用
+    LCD_Set_XY/Size/Color（这三个仍正常 SER_Write）让屏幕有反应；
+    而"切换显示方向"是纯单条命令 LCD_State，前面无辅助写，整条未发
+    → 方向怎么点都不动。
+    修复：恢复 SER_Write(hex_use)，一次覆盖全部 10 处调用点。
+    """
+    global Device_State
+    _tag = sys._getframe(1).f_code.co_name
+    # 关键：先把命令写到设备（原始字节码 LCD_State offset 464-482）。
+    SER_Write(hex_use)
+    recv = b''
+    # 温和读取：最多 3 次（原版只读 1 次）。V1.48 的 30 次重试在设备
+    # 切换显示模式忙时会疯狂压串口，诱发 ClearCommError → 假性断联。
+    for _retry in range(3):
+        recv = SER_Read()
+        if recv != 0 and len(recv) >= 2:
+            break
+        time.sleep(0.002)
+    if recv == 0:
+        return 0
+    if len(recv) != 0:
+        if recv[0] != hex_use[0] or recv[1] != hex_use[1]:
+            # 响应不匹配（多为残留/半包）不再直接断联，只记录；
+            # 真断联交给 SER 层的连续失败计数判断，避免单次误判。
+            _SER_LOG_COUNT[0] += 1
+            if _SER_LOG_COUNT[0] <= 3 or _SER_LOG_COUNT[0] % 25 == 0:
+                try:
+                    _cmd_s = bytes(hex_use).hex()
+                    _rcv_s = bytes(recv).hex()
+                except Exception:
+                    _cmd_s, _rcv_s = repr(hex_use), repr(recv)
+                print('[串口容错] %s响应不匹配 cmd=%s recv=%s (不立即断联)' % (
+                    _tag, _cmd_s, _rcv_s))
+        return None
+
+
+# ---- Read_M_u8 ----
+def Read_M_u8(add):
+    # 原始字节码(offset 294~424)为 while 重试：空读 b'' 必须继续等，
+    # 绝不能返回 None（否则 bytearray.append(None) 抛异常，识别后初始化中断）。
+    # 这里加 100 次×5ms 超时保护，正常设备第 1~2 次即返回。
+    hex_use = bytearray()
+    hex_use.append(0)
+    hex_use.append(48)
+    hex_use.append(0)
+    hex_use.append(add // 256)
+    hex_use.append(add % 256)
+    hex_use.append(0)
+    SER_Write(hex_use)
+    for _retry in range(100):
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return recv[5]
+        time.sleep(0.005)
+    print('警告: Read_M_u8 地址 %d 读取超时(已跳过)' % add)
+    return 0
+
+
+# ---- Read_M_u16 ----
+def Read_M_u16(add):
+    # 同上：原始字节码为 while 重试，空读不得返回 None。
+    hex_use = bytearray()
+    hex_use.append(0)
+    hex_use.append(48)
+    hex_use.append(32)
+    hex_use.append(add % 256)
+    hex_use.append(0)
+    hex_use.append(0)
+    SER_Write(hex_use)
+    for _retry in range(100):
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return recv[4] * 256 + recv[5]
+        time.sleep(0.005)
+    print('警告: Read_M_u16 地址 %d 读取超时(已跳过)' % add)
+    return 0
+
+
+# ---- Write_M_u8 ----
+def Write_M_u8(add, data_w):
+    # 原始字节码(offset 328~418)同为 while 重试。
+    hex_use = bytearray()
+    hex_use.append(0)
+    hex_use.append(48)
+    hex_use.append(128)
+    hex_use.append(add // 256)
+    hex_use.append(add % 256)
+    hex_use.append(data_w % 256)
+    SER_Write(hex_use)
+    for _retry in range(100):
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return None
+        time.sleep(0.005)
+    print('警告: Write_M_u8 地址 %d 写入无响应' % add)
+    return 0
+
+
+# ---- Write_M_u16 ----
+def Write_M_u16(add, data_w):
+    # 同上：原始字节码为 while 重试。
+    hex_use = bytearray()
+    hex_use.append(0)
+    hex_use.append(48)
+    hex_use.append(32)
+    hex_use.append(add % 256)
+    hex_use.append(data_w // 256)
+    hex_use.append(data_w % 256)
+    SER_Write(hex_use)
+    for _retry in range(100):
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return None
+        time.sleep(0.005)
+    print('警告: Write_M_u16 地址 %d 写入无响应' % add)
+    return 0
+
+
+# ---- Read_ADC_CH ----
+def Read_ADC_CH(ch):
+    """读取 ADC 通道（V1.48 加固）。
+
+    原始字节码(offset 363~436)：发 [8,ch,0,0,0,0]，while 读到非空即取
+    [4][5]；空读返回 0。两个隐患：
+      1) 空读返回 0 → `0 < ADC_det` 恒真 → 误判按键按下；
+      2) 不校验帧头 → LCD 的 ACK(02 03...) 被当成 ADC 值。
+    真机日志证据：LCD 命令回读读到 `080900000e1c`(3612)，而正常 ADC
+    约 3933、ADC_det=3808。LCD/ADC 响应在串口缓冲区错位，读数在阈值
+    附近抖动 → 边沿触发状态机反复 State_machine+1 → 状态自动跳到 PC
+    状态、切方向也被 +1。
+    修复：帧头校验（只接受 [8,ch,...]）+ 3 次中值滤波；超时返回
+    65535(>ADC_det) 表示"未按下"，绝不误触发。
+    """
+    vals = []
+    for _s in range(3):
+        hex_use = bytearray([8, ch, 0, 0, 0, 0])
+        SER_Write(hex_use)
+        got = False
+        for _retry in range(60):
+            recv = SER_Read()
+            if recv == 0 or len(recv) == 0:
+                time.sleep(0.003)
+                continue
+            # 帧头校验：只接受本通道 ADC 响应帧 [8, ch, ...]，长度>=6
+            if len(recv) >= 6 and recv[0] == 8 and recv[1] == ch:
+                vals.append(recv[4] * 256 + recv[5])
+                got = True
+                break
+            # 其他帧（LCD ACK / 错位帧 / 握手残留）一律丢弃继续读
+            time.sleep(0.002)
+        if not got:
+            vals.append(65535)
+    if not vals:
+        return 65535
+    vals.sort()
+    return vals[len(vals) // 2]   # 中值：滤掉单次错位污染值
+
+
+# ---- Read_M_SFR_Data ----
+def Read_M_SFR_Data(add):
+    # 按原始字节码(offset 62~1038)重建：两个阶段必须分开。
+    # 反编译版错误地把解析循环塞进读取循环内部，第一次 i=1 即越界；
+    # 且把字节码里的 data_type 判断误写成 State_machine，导致元数据解析失败。
+    SFR_data = bytearray()
+    for i in range(0, 256):
+        SFR_data.append(Read_M_u8(add + i))
+    data_type = 0
+    data_num = 0
+    data_len = 0
+    data_use = bytearray()
+    data_name = b''
+    data_unit = b''
+    data_family = b''
+    data_data = b''
+    for i in range(0, 256):
+        if SFR_data[i] != 0 and data_type < 3:
+            data_use.append(SFR_data[i])
+            continue
+        elif data_type < 3:
+            if len(data_use) == 0:
+                return None
+            if data_type == 0:
+                data_name = data_use
+                data_type = 1
+            elif data_type == 1:
+                data_unit = data_use
+                data_type = 2
+            elif data_type == 2:
+                data_family = data_use
+                data_type = 3
+                if int(ord(data_use) // 32) == 0:
+                    data_len = 2
+                elif int(ord(data_use) // 32) == 1:
+                    data_len = 1
+                elif int(ord(data_use) // 32) == 2:
+                    data_len = 2
+                elif int(ord(data_use) // 32) == 3:
+                    data_len = data_family[0] % 32
+            data_use = bytearray()
+            continue
+        if data_len > 0 and data_type == 3:
+            data_use.append(SFR_data[i])
+            data_len = data_len - 1
+        if data_len == 0 and data_type == 3:
+            data_data = data_use
+            data_type = 0
+            My_MSN_Data.append(MSN_Data(data_name, data_unit, data_family, data_data))
+            data_use = bytearray()
+    return None
+
+
+# ---- Print_MSN_Data ----
+def Print_MSN_Data():
+    num = len(My_MSN_Data)
+    data_str = ''
+    print('MSN数据总数为：' + str(num))
+    for i in range(0, num):
+        data_str = data_str + '序号：' + str(i) + '    名称：' + str(My_MSN_Data[i].name) + '    单位:' + str(My_MSN_Data[i].unit)
+        if ord(My_MSN_Data[i].family) // 32 == 0:
+            data_str = data_str + '    类型：u8_SFR地址,长度' + str(ord(My_MSN_Data[i].family) % 32)
+            data_str = data_str + '    地址：' + str(int(My_MSN_Data[i].data[0]) * 256 + int(My_MSN_Data[i].data[1]))
+        elif ord(My_MSN_Data[i].family) // 32 == 1:
+            data_str = data_str + '    类型：u16_SFR地址,长度' + str(ord(My_MSN_Data[i].family) % 32)
+            data_str = data_str + '    地址：' + str(int(My_MSN_Data[i].data[0]))
+        elif ord(My_MSN_Data[i].family) // 32 == 2:
+            data_str = data_str + '    类型：u32_SFR地址,长度：' + str(ord(My_MSN_Data[i].family) % 32)
+            data_str = data_str + '    地址：' + str(int(My_MSN_Data[i].data[0]) * 256 + int(My_MSN_Data[i].data[1]))
+        elif ord(My_MSN_Data[i].family) // 32 == 3:
+            data_str = data_str + '    类型：字符串,长度' + str(ord(My_MSN_Data[i].family) % 32)
+            data_str = data_str + '    数据：' + str(My_MSN_Data[i].data)
+        elif ord(My_MSN_Data[i].family) // 32 == 4:
+            data_str = data_str + '    类型：u8数组数据,长度' + str(int(My_MSN_Data[i].family) % 32)
+            data_str = data_str + '    数据：' + str(My_MSN_Data[i].data)
+        print(data_str)
+        data_str = ''
+    return None
+
+
+# ---- Read_MSN_Data ----
+def Read_MSN_Data(name_use):
+    num = len(My_MSN_Data)
+    use_data = []
+    for i in range(0, num):
+        if My_MSN_Data[i].name == name_use:
+            if ord(My_MSN_Data[i].family) // 32 == 0:
+                sfr_add = int(My_MSN_Data[i].data[0]) * 256 + int(My_MSN_Data[i].data[1])
+                for n in range(0, ord(My_MSN_Data[i].family) % 32):
+                    use_data.append(Read_M_u8(sfr_add + n))
+            if ord(My_MSN_Data[i].family) // 32 == 1:
+                use_data = Read_M_u16(int(My_MSN_Data[i].data[0]))
+            elif ord(My_MSN_Data[i].family) // 32 == 3:
+                use_data = My_MSN_Data[i].data
+            elif ord(My_MSN_Data[i].family) // 32 == 4:
+                use_data = My_MSN_Data[i].data
+            print(str(My_MSN_Data[i].name) + '=' + str(use_data))
+
+            # 原始字节码 offset 1070：栈上两个值均为 use_data，
+            # 反编译版误写成 None；调用方虽只取第二项，仍按字节码校正。
+            return use_data, use_data
+    # 原始字节码 offset 1082：该判断在 FOR_ITER 循环结束之后，
+    # 反编译版错放进循环内，导致第一条不匹配就误报；bytes 名称还需 str() 兼容。
+    if name_use != 0:
+        print('"' + str(name_use) + '"' + '不存在,请检查名称是否正确')
+    return 0
+
+
+# ---- Write_MSN_Data ----
+def Write_MSN_Data(name_use, data_w):
+    num = len(My_MSN_Data)
+    for i in range(0, num):
+        if My_MSN_Data[i].name == name_use:
+            if int(My_MSN_Data[i].family) // 32 == 0:
+                Write_M_u8(int(My_MSN_Data[i].data[0]) * 256 + int(My_MSN_Data[i].data[1]), data_w)
+                print('"' + str(name_use) + '"写入' + str(data_w) + '完成')
+                return 0
+            if int(My_MSN_Data[i].family) // 32 == 1:
+                Write_M_u16(int(My_MSN_Data[i].data[0]), data_w)
+                print('"' + str(name_use) + '"写入' + str(data_w) + '完成')
+                return 0
+    print('"' + str(name_use) + '"不存在,请检查名称是否正确')
+    return None
+
+
+# ---- Write_Flash_Page ----
+# V1.48修复: 原反编译把 SER_Write/ACK 错放进 64 次循环内, 第一次迭代就 return,
+# 导致每页只写 4 字节。按原始字节码恢复: 循环内只拼 64 组数据, 循环外追加命令头尾后一次写入。
+def Write_Flash_Page(Page_add, data_w, Page_num):
+    hex_use = bytearray()
+    for i in range(0, 64):
+        hex_use.append(4)
+        hex_use.append(i)
+        hex_use.append(data_w[i * 4 + 0])
+        hex_use.append(data_w[i * 4 + 1])
+        hex_use.append(data_w[i * 4 + 2])
+        hex_use.append(data_w[i * 4 + 3])
+    hex_use.append(3)
+    hex_use.append(1)
+    hex_use.append(Page_add // 65536)
+    hex_use.append((Page_add % 65536) // 256)
+    hex_use.append(Page_add % 65536 % 256)
+    hex_use.append(Page_num % 256)
+    SER_Write(hex_use)
+    while True:
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return None
+
+
+# ---- Write_Flash_Page_fast ----
+# V1.48修复: 同 Write_Flash_Page, 原反编译把 SER_Write/ACK/return 错放进循环内,
+# 每页只烧 4 字节就返回。按原始字节码恢复为: 循环内拼数据, 循环外一次写入并等 ACK。
+def Write_Flash_Page_fast(Page_add, data_w, Page_num):
+    hex_use = b''
+    for i in range(0, 64):
+        hex_use = hex_use + int(4).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(i).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 0].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 1].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 2].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 3].to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_add // 65536).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int((Page_add % 65536) // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_add % 65536 % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_num).to_bytes(1, byteorder = 'little')
+    SER_Write(hex_use)
+    while True:
+        recv = SER_Read()
+        if recv == 0:
+            return 0
+        if len(recv) != 0:
+            return None
+
+
+# ---- Erase_Flash_page ----
+def Erase_Flash_page(add, size):
+    hex_use = bytearray()
+    hex_use.append(3)
+    hex_use.append(2)
+    hex_use.append((add % 65536) // 256)
+    hex_use.append(add % 65536 % 256)
+    hex_use.append((size % 65536) // 256)
+    hex_use.append(size % 65536 % 256)
+    SER_Write(hex_use)
+    recv = SER_Read()
+    if recv == 0:
+        return 0
+    if len(recv) != 0:
+        return None
+
+
+# ---- Read_Flash_byte ----
+def Read_Flash_byte(add):
+    hex_use = bytearray()
+    hex_use.append(3)
+    hex_use.append(0)
+    hex_use.append(add // 65536)
+    hex_use.append((add % 65536) // 256)
+    hex_use.append(add % 65536 % 256)
+    hex_use.append(0)
+    SER_Write(hex_use)
+    recv = SER_Read()
+    if recv == 0:
+        return 0
+    if len(recv) != 0:
+        print(recv[5])
+        return recv[5]
+
+
+# ---- Write_Flash_Photo_fast ----
+# V1.48修复: 原反编译把残余页处理嵌在主循环内部, 且 Write_Flash_Page_fast 在
+# 补 0xFF 的循环里被调用, 第一次迭代就 return —— 只写第0页+残余页就结束。
+# 按原始字节码恢复: 主循环写全部整页, 循环外单独处理尾页(先补齐256字节再写一次)。
+def Write_Flash_Photo_fast(Page_add, Photo_name, filepath=None):
+    # V1.48: filepath 可选，用于烧写打包在 exe 内的底图(_MEIPASS 绝对路径)。
+    # 不传时保持原行为：Photo_name + '.bin'（相对当前目录）。
+    if filepath is None:
+        filepath = Photo_name + '.bin'
+
+    try:
+        binfile = open(filepath, 'rb')
+    except:
+        print('找不到“' + filepath + '”文件,请检查其位置是否位于当前目录下')
+        print('文件路径或格式出错!')
+        return 0
+
+    Fsize = os.path.getsize(filepath)
+    print('找到“' + filepath + '”文件,大小：' + str(Fsize) + ' B')
+    print('大小' + str(Fsize) + 'B,烧录中...')
+    u_time = time.time()
+    if Fsize % 256 != 0:
+        Erase_Flash_page(Page_add, Fsize // 256 + 1)
+    else:
+        Erase_Flash_page(Page_add, Fsize // 256)
+    for i in range(0, Fsize // 256):
+        Fdata = binfile.read(256)
+        Write_Flash_Page_fast(Page_add + i, Fdata, 1)
+    if Fsize % 256 != 0:
+        Fdata = binfile.read(Fsize % 256)
+        for i in range(Fsize % 256, 256):
+            Fdata = Fdata + int(255).to_bytes(1, byteorder = 'little')
+        Write_Flash_Page_fast(Page_add + Fsize // 256, Fdata, 1)
+    u_time = time.time() - u_time
+    print(filepath + ' 烧写完成,耗时' + str(u_time) + '秒')
+    print('烧写完成,耗时' + str(int(u_time * 1000)) + 'ms')
+    return None
+
+
+# ---- Write_Flash_hex_fast ----
+# V1.48修复: 同 Write_Flash_Photo_fast, 残余页块移出主循环, 补齐256字节后只写一次。
+def Write_Flash_hex_fast(Page_add, img_use):
+    Fsize = len(img_use)
+    print('大小' + str(Fsize) + 'B,烧录中...')
+    u_time = time.time()
+    if Fsize % 256 != 0:
+        Erase_Flash_page(Page_add, Fsize // 256 + 1)
+    else:
+        Erase_Flash_page(Page_add, Fsize // 256)
+    for i in range(0, Fsize // 256):
+        Fdata = img_use[:256]
+        img_use = img_use[256:]
+        Write_Flash_Page_fast(Page_add + i, Fdata, 1)
+    if Fsize % 256 != 0:
+        Fdata = img_use
+        for i in range(Fsize % 256, 256):
+            Fdata = Fdata + int(255).to_bytes(1, byteorder = 'little')
+        Write_Flash_Page_fast(Page_add + Fsize // 256, Fdata, 1)
+    u_time = time.time() - u_time
+    print('烧写完成,耗时' + str(int(u_time * 1000)) + 'ms')
+    return None
+
+
+# ---- Write_Flash_ZK ----
+# V1.48修复: 残余页块移出主循环, 补齐256字节后只写一次, 完成打印统一放最后。
+def Write_Flash_ZK(Page_add, ZK_name):
+    filepath = ZK_name + '.bin'
+
+    try:
+        binfile = open(filepath, 'rb')
+    except:
+        print('找不到“' + filepath + '”文件,请检查其位置是否位于当前目录下')
+        return 0
+
+    Fsize = os.path.getsize(filepath) - 6
+    print('找到“' + filepath + '”文件,大小：' + str(Fsize) + ' B')
+    for i in range(0, Fsize // 256):
+        Fdata = binfile.read(256)
+        Write_Flash_Page(Page_add + i, Fdata, 1)
+    if Fsize % 256 != 0:
+        Fdata = binfile.read(Fsize % 256)
+        for i in range(Fsize % 256, 256):
+            Fdata = Fdata + int(255).to_bytes(1, byteorder = 'little')
+        Write_Flash_Page(Page_add + Fsize // 256, Fdata, 1)
+    print(filepath + ' 烧写完成')
+    return None
+
+
+# ---- LCD_Set_XY ----
+def LCD_Set_XY(LCD_D0, LCD_D1):
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 % 256).to_bytes(1, byteorder = 'little')
+    SER_Write(hex_use)
+
+
+# ---- LCD_Set_Size ----
+def LCD_Set_Size(LCD_D0, LCD_D1):
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(1).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 % 256).to_bytes(1, byteorder = 'little')
+    SER_Write(hex_use)
+
+
+# ---- LCD_Set_Color ----
+def LCD_Set_Color(LCD_D0, LCD_D1):
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D0 % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_D1 % 256).to_bytes(1, byteorder = 'little')
+    SER_Write(hex_use)
+
+
+# ---- LCD_Photo ----
+def LCD_Photo(LCD_X, LCD_Y, LCD_X_Size, LCD_Y_Size, Page_Add):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Size(LCD_X_Size, LCD_Y_Size)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_ADD ----
+def LCD_ADD(LCD_X, LCD_Y, LCD_X_Size, LCD_Y_Size):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Size(LCD_X_Size, LCD_Y_Size)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(7).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_State ----
+def LCD_State(LCD_S):
+    global Device_State
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(10).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(LCD_S).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_DATA ----
+def LCD_DATA(data_w, size):
+    hex_use = b''
+    for i in range(0, 64):
+        hex_use = hex_use + int(4).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(i).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 0].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 1].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 2].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + data_w[i * 4 + 3].to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(2).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(8).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(size // 256).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(size % 256).to_bytes(1, byteorder = 'little')
+        hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+        SER_Write(hex_use)
+        return None
+
+
+# ---- Write_LCD_Photo_fast ----
+def Write_LCD_Photo_fast(x_star, y_star, x_size, y_size, Photo_name):
+    filepath = Photo_name + '.bin'
+
+    try:
+        binfile = open(filepath, 'rb')
+    except:
+        print('找不到“' + filepath + '”文件,请检查其位置是否位于当前目录下')
+        return 0
+
+    Fsize = os.path.getsize(filepath)
+    print('找到“' + filepath + '”文件,大小：' + str(Fsize) + ' B')
+    u_time = time.time()
+    LCD_ADD(x_star, y_star, x_size, y_size)
+    for i in range(0, Fsize // 256):
+        Fdata = binfile.read(256)
+        LCD_DATA(Fdata, 256)
+        if Fsize % 256 != 0:
+            Fdata = binfile.read(Fsize % 256)
+            for i in range(Fsize % 256, 256):
+                Fdata = Fdata + int(255).to_bytes(1, byteorder = 'little')
+                LCD_DATA(Fdata, Fsize % 256)
+                u_time = time.time() - u_time
+                print(filepath + ' 显示完成,耗时' + str(u_time) + '秒')
+                return None
+
+
+# ---- Write_LCD_Photo_fast1 ----
+def Write_LCD_Photo_fast1(x_star, y_star, x_size, y_size, Photo_name):
+    filepath = Photo_name + '.bin'
+
+    try:
+        binfile = open(filepath, 'rb')
+    except:
+        print('找不到“' + filepath + '”文件,请检查其位置是否位于当前目录下')
+        return 0
+
+    Fsize = os.path.getsize(filepath)
+    print('找到“' + filepath + '”文件,大小：' + str(Fsize) + ' B')
+    u_time = time.time()
+    LCD_ADD(x_star, y_star, x_size, y_size)
+    hex_use = bytearray()
+    for j in range(0, Fsize // 256):
+        data_w = binfile.read(256)
+        for i in range(0, 64):
+            hex_use.append(4)
+            hex_use.append(i)
+            hex_use.append(data_w[i * 4 + 0])
+            hex_use.append(data_w[i * 4 + 1])
+            hex_use.append(data_w[i * 4 + 2])
+            hex_use.append(data_w[i * 4 + 3])
+            hex_use.append(2)
+            hex_use.append(3)
+            hex_use.append(8)
+            hex_use.append(1)
+            hex_use.append(0)
+            hex_use.append(0)
+            if Fsize % 256 != 0:
+                data_w = binfile.read(Fsize % 256)
+                for i in range(Fsize % 256, 256):
+                    data_w = data_w + int(255).to_bytes(1, byteorder = 'little')
+                    for i in range(0, 64):
+                        hex_use.append(4)
+                        hex_use.append(i)
+                        hex_use.append(data_w[i * 4 + 0])
+                        hex_use.append(data_w[i * 4 + 1])
+                        hex_use.append(data_w[i * 4 + 2])
+                        hex_use.append(data_w[i * 4 + 3])
+                        hex_use.append(2)
+                        hex_use.append(3)
+                        hex_use.append(8)
+                        hex_use.append(0)
+                        hex_use.append(Fsize % 256)
+                        hex_use.append(0)
+                        hex_use.append(2)
+                        hex_use.append(3)
+                        hex_use.append(9)
+                        hex_use.append(0)
+                        hex_use.append(0)
+                        hex_use.append(0)
+                        SER_Write(hex_use)
+                        u_time = time.time() - u_time
+                        print(filepath + ' 显示完成,耗时' + str(u_time) + '秒')
+                        return None
+
+
+# ---- Write_LCD_Screen_fast ----
+def Write_LCD_Screen_fast(x_star, y_star, x_size, y_size, Photo_data):
+    LCD_ADD(x_star, y_star, x_size, y_size)
+    Photo_data_use = Photo_data
+    hex_use = bytearray()
+    for j in range(0, x_size * y_size * 2 // 256):
+        data_w = Photo_data_use[:256]
+        Photo_data_use = Photo_data_use[256:]
+        cmp_use = []
+        for i in range(0, 64):
+            cmp_use.append(data_w[i * 4 + 0] * 256 * 256 * 256 + data_w[i * 4 + 1] * 256 * 256 + data_w[i * 4 + 2] * 256 + data_w[i * 4 + 3])
+            result = max(set(cmp_use), key = cmp_use.count)
+            hex_use.append(2)
+            hex_use.append(4)
+            color_ram = result
+            hex_use.append(color_ram // 16777216)
+            color_ram = color_ram % 16777216
+            hex_use.append(color_ram // 65536)
+            color_ram = color_ram % 65536
+            hex_use.append(color_ram // 256)
+            hex_use.append(color_ram % 256)
+            for i in range(0, 64):
+                if data_w[i * 4 + 0] * 256 * 256 * 256 + data_w[i * 4 + 1] * 256 * 256 + data_w[i * 4 + 2] * 256 + data_w[i * 4 + 3] != result:
+                    hex_use.append(4)
+                    hex_use.append(i)
+                    hex_use.append(data_w[i * 4 + 0])
+                    hex_use.append(data_w[i * 4 + 1])
+                    hex_use.append(data_w[i * 4 + 2])
+                    hex_use.append(data_w[i * 4 + 3])
+                hex_use.append(2)
+                hex_use.append(3)
+                hex_use.append(8)
+                hex_use.append(1)
+                hex_use.append(0)
+                hex_use.append(0)
+                if x_size * y_size * 2 % 256 != 0:
+                    data_w = Photo_data_use
+                    for i in range(x_size * y_size * 2 % 256, 256):
+                        data_w.append(255)
+                        for i in range(0, 64):
+                            hex_use.append(4)
+                            hex_use.append(i)
+                            hex_use.append(data_w[i * 4 + 0])
+                            hex_use.append(data_w[i * 4 + 1])
+                            hex_use.append(data_w[i * 4 + 2])
+                            hex_use.append(data_w[i * 4 + 3])
+                            hex_use.append(2)
+                            hex_use.append(3)
+                            hex_use.append(8)
+                            hex_use.append(0)
+                            hex_use.append(x_size * y_size * 2 % 256)
+                            hex_use.append(0)
+                            SER_Write(hex_use)
+                            return None
+
+
+# ---- Write_LCD_Screen_fast1 ----
+def Write_LCD_Screen_fast1(x_star, y_star, x_size, y_size, Photo_data):
+    LCD_ADD(x_star, y_star, x_size, y_size)
+    Photo_data_use = Photo_data
+    hex_use = bytearray()
+    for j in range(0, x_size * y_size * 2 // 256):
+        data_w = Photo_data_use[:256]
+        Photo_data_use = Photo_data_use[256:]
+        for i in range(0, 64):
+            hex_use.append(4)
+            hex_use.append(i)
+            hex_use.append(data_w[i * 4 + 0])
+            hex_use.append(data_w[i * 4 + 1])
+            hex_use.append(data_w[i * 4 + 2])
+            hex_use.append(data_w[i * 4 + 3])
+            hex_use.append(2)
+            hex_use.append(3)
+            hex_use.append(8)
+            hex_use.append(1)
+            hex_use.append(0)
+            hex_use.append(0)
+            if x_size * y_size * 2 % 256 != 0:
+                data_w = Photo_data_use
+                for i in range(x_size * y_size * 2 % 256, 256):
+                    data_w.append(255)
+                    for i in range(0, 64):
+                        hex_use.append(4)
+                        hex_use.append(i)
+                        hex_use.append(data_w[i * 4 + 0])
+                        hex_use.append(data_w[i * 4 + 1])
+                        hex_use.append(data_w[i * 4 + 2])
+                        hex_use.append(data_w[i * 4 + 3])
+                        hex_use.append(2)
+                        hex_use.append(3)
+                        hex_use.append(8)
+                        hex_use.append(0)
+                        hex_use.append(x_size * y_size * 2 % 256)
+                        hex_use.append(0)
+                        hex_use.append(2)
+                        hex_use.append(3)
+                        hex_use.append(9)
+                        hex_use.append(0)
+                        hex_use.append(0)
+                        hex_use.append(0)
+                        SER_Write(hex_use)
+                        return None
+
+
+# ---- LCD_Photo_wb ----
+def LCD_Photo_wb(LCD_X, LCD_Y, LCD_X_Size, LCD_Y_Size, Page_Add, LCD_FC, LCD_BC):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Size(LCD_X_Size, LCD_Y_Size)
+    LCD_Set_Color(LCD_FC, LCD_BC)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(1).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_ASCII_32X64 ----
+def LCD_ASCII_32X64(LCD_X, LCD_Y, Txt, LCD_FC, LCD_BC, Num_Page):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Color(LCD_FC, LCD_BC)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(ord(Txt)).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Num_Page // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Num_Page % 256).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_GB2312_16X16 ----
+def LCD_GB2312_16X16(LCD_X, LCD_Y, Txt, LCD_FC, LCD_BC):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Color(LCD_FC, LCD_BC)
+    Txt_Data = Txt.encode('gb2312')
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Txt_Data[0]).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Txt_Data[1]).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_Photo_wb_MIX ----
+def LCD_Photo_wb_MIX(LCD_X, LCD_Y, LCD_X_Size, LCD_Y_Size, Page_Add, LCD_FC, BG_Page):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Size(LCD_X_Size, LCD_Y_Size)
+    LCD_Set_Color(LCD_FC, BG_Page)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(4).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Page_Add % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_ASCII_32X64_MIX ----
+def LCD_ASCII_32X64_MIX(LCD_X, LCD_Y, Txt, LCD_FC, BG_Page, Num_Page):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Color(LCD_FC, BG_Page)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(5).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(ord(Txt)).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Num_Page // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Num_Page % 256).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_GB2312_16X16_MIX ----
+def LCD_GB2312_16X16_MIX(LCD_X, LCD_Y, Txt, LCD_FC, BG_Page):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Color(LCD_FC, BG_Page)
+    Txt_Data = Txt.encode('gb2312')
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(6).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Txt_Data[0]).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(Txt_Data[1]).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- LCD_Color_set ----
+def LCD_Color_set(LCD_X, LCD_Y, LCD_X_Size, LCD_Y_Size, F_Color):
+    global Device_State
+    LCD_Set_XY(LCD_X, LCD_Y)
+    LCD_Set_Size(LCD_X_Size, LCD_Y_Size)
+    hex_use = int(2).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(3).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(11).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(F_Color // 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(F_Color % 256).to_bytes(1, byteorder = 'little')
+    hex_use = hex_use + int(0).to_bytes(1, byteorder = 'little')
+    return _lcd_ack_check(hex_use)
+
+
+# ---- TIM1 ----
+def TIM1():
+    global time_out
+    # 修复：程序退出时停止递归，避免非 daemon 定时器链阻塞进程退出
+    if not _APP_RUNNING[0]:
+        return
+    time_out = 1
+    timer1 = threading.Timer(0.2, TIM1)
+    timer1.daemon = True     # 保险：即使来不及停止，也不阻塞解释器退出
+    timer1.start()
+
+
+# ---- show_gif ----
+def show_gif():
+    global State_change, gif_num
+    if State_change == 1:
+        State_change = 0
+        gif_num = 0
+    if State_change == 0:
+        LCD_Photo(0, 0, 160, 80, gif_num * 100)
+        gif_num = gif_num + 1
+        if gif_num > 35:
+            gif_num = 0
+    time.sleep(0.05)
+
+
+# ---- V1.48: 实时网速采样 ----
+def get_net_speed_mbps():
+    """返回当前实时网速(Mbps, 收发合计)。用 net_io_counters 累计字节差分。
+
+    首次调用只建立基准返回 0；之后按两次采样的字节差 / 时间差计算。
+    异常(取不到网卡计数)时返回上次值或 0，绝不让主线程崩溃。
+    """
+    global _net_sample
+    try:
+        cnt = psutil.net_io_counters()
+        total = cnt.bytes_sent + cnt.bytes_recv
+        now = time.time()
+        prev_t, prev_b = _net_sample[0], _net_sample[1]
+        _net_sample[0], _net_sample[1] = now, total
+        if prev_t is None:
+            return 0.0
+        dt = now - prev_t
+        if dt <= 0:
+            return 0.0
+        delta = total - prev_b
+        if delta < 0:      # 网卡计数回绕/重置，跳过本次
+            return 0.0
+        return delta * 8.0 / dt / 1000000.0   # bytes -> bits -> Mbps
+    except Exception:
+        return 0.0
+
+
+# ---- V1.48: 磁盘读写速率采样（改用字节差分，Windows/Linux 都可靠）----
+def get_disk_busy_percent():
+    """返回磁盘读写活动指数 0~99，基于 read_bytes+write_bytes 差分速率(MB/s)。
+
+    【为什么改】原实现用 busy_time / (read_time+write_time) 差分：Windows 上
+    psutil.disk_io_counters() 没有 busy_time 字段，read_time/write_time 又是
+    累计毫秒级、增长极慢，差分常为 0 → 屏幕恒显 0。改用 read_bytes+write_bytes
+    差分是真实现代系统上最可靠的磁盘活动量，任何读写都会立刻体现。
+
+    速率(MB/s) ×3 放大，让轻量读写也能到个位数可见；封顶 99。
+    首次调用只建立基准返回 0；异常返回 0，绝不让主线程崩溃。
+    """
+    global _disk_sample
+    try:
+        d = psutil.disk_io_counters()
+        if d is None:
+            return 0.0
+        now = time.time()
+        total = int(d.read_bytes) + int(d.write_bytes)
+        pt, ptotal = _disk_sample[0], _disk_sample[2]
+        # 沿用状态数组：[时间戳, 保留, 上次总字节, 保留]
+        _disk_sample[0], _disk_sample[2] = now, total
+        if pt is None:
+            return 0.0
+        dt = now - pt
+        if dt <= 0:
+            return 0.0
+        delta = total - ptotal
+        if delta < 0:                         # 计数回绕/重置
+            return 0.0
+        mbps = delta / dt / 1000000.0         # 字节/秒 -> MB/s
+        return max(0.0, min(99.0, mbps * 3.0))  # ×3 放大可见度
+    except Exception:
+        return 0.0
+
+
+# ---- V1.48: 可视化封装：EMA 平滑 + 峰值保持衰减 ----
+def _vis_hold(vis, instant, decay=0.72):
+    """把瞬时指标(0~99)变成可视数值。
+
+    - 上升：立即跟随瞬时值（peak = max(瞬时, 峰值*decay)），有活动立刻跳起；
+    - 下降：峰值按 decay 每帧衰减，约 4~5 帧(≈3 秒)回落到 0，不会瞬间消失；
+    - EMA：平滑瞬时抖动，显示更稳。
+    vis = [EMA值, 保持峰值]，原地更新，返回 0~99 整数。
+    """
+    ema = vis[0] * 0.4 + instant * 0.6
+    peak = instant if instant > vis[1] * decay else vis[1] * decay
+    vis[0], vis[1] = ema, peak
+    val = int(max(ema, peak) + 0.5)
+    return max(0, min(99, val))
+
+
+# ---- V1.48: Wifi 带宽占用率采样 ----
+def _find_wifi_nic():
+    """返回 (网卡名, 链路速率Mbps)。优先名字含 Wi-Fi/WLAN/无线 且 UP 的网卡；
+    找不到时退回速率最大的 UP 网卡（台式机仅以太网也有读数），再不行返回 (None,0)。"""
+    try:
+        stats = psutil.net_if_stats()
+        keys = ('wi-fi', 'wifi', 'wlan', 'wireless', '无线', '802.11')
+        wifi = []
+        any_up = []
+        for name, s in stats.items():
+            if not s.isup or s.speed <= 0:
+                continue
+            any_up.append((name, s.speed))
+            low = name.lower()
+            if any(k in low for k in keys):
+                wifi.append((name, s.speed))
+        if wifi:
+            return max(wifi, key=lambda x: x[1])
+        if any_up:
+            return max(any_up, key=lambda x: x[1])
+    except Exception:
+        pass
+    return (None, 0)
+
+
+def get_wifi_util_percent():
+    """返回 Wifi 带宽占用率 0~99（百分比）= 该网卡实时吞吐 / 链路速率 * 100。
+
+    net_io_counters(pernic=True) 取该网卡收发字节差分，net_if_stats().speed 取链路速率。
+    首次调用/切换网卡只建立基准返回 0；异常返回 0，绝不让主线程崩溃。
+    """
+    global _wifi_sample
+    try:
+        name, link_mbps = _find_wifi_nic()
+        if not name or link_mbps <= 0:
+            return 0.0
+        c = psutil.net_io_counters(pernic=True).get(name)
+        if c is None:
+            return 0.0
+        total = int(c.bytes_sent) + int(c.bytes_recv)
+        now = time.time()
+        pt, pb, pname = _wifi_sample[0], _wifi_sample[1], _wifi_sample[2]
+        _wifi_sample[0], _wifi_sample[1], _wifi_sample[2] = now, total, name
+        if pt is None or pname != name:      # 首次 / 网卡切换 → 重建基准
+            return 0.0
+        dt = now - pt
+        if dt <= 0:
+            return 0.0
+        delta = total - pb
+        if delta < 0:                        # 计数回绕/重置
+            return 0.0
+        mbps = delta * 8.0 / dt / 1000000.0
+        pct = mbps / float(link_mbps) * 100.0
+        return max(0.0, min(99.0, pct))
+    except Exception:
+        return 0.0
+
+
+# ---- show_PC_state ----
+def show_PC_state(FC, BC):
+    global State_change
+    photo_add = 4038
+    num_add = 4026
+    if State_change == 1:
+        State_change = 0
+        LCD_Photo_wb(0, 0, 160, 80, photo_add, FC, BC)
+    if State_change == 0:
+        CPU = int(psutil.cpu_percent(interval = 0.5))
+        mem = psutil.virtual_memory()
+        RAM = int(mem.percent)
+        # V1.48: 右下 -> 实时网速(收发合计 Mbps, 不÷10, 1Mbps 即显示1)；
+        #        左下 -> 磁盘读写活动指数(MB/s×3)。两者都过 _vis_hold 做
+        #        EMA 平滑 + 峰值保持：有活动立即跳起，停止后≈3秒回落到0。
+        # 上面 cpu_percent(interval=0.5) 已阻塞约 0.5s，正好作为采样间隔。
+        WIFI = _vis_hold(_net_vis, get_net_speed_mbps())      # 右下(104,47): 网速 Mbps
+        DISK = _vis_hold(_disk_vis, get_disk_busy_percent())  # 左下(24,47): 磁盘活动
+        if CPU >= 100:
+            LCD_Photo_wb(24, 0, 8, 33, 10 + num_add, FC, BC)
+            CPU = CPU % 100
+        else:
+            LCD_Photo_wb(24, 0, 8, 33, 11 + num_add, FC, BC)
+        LCD_Photo_wb(32, 0, 24, 33, CPU // 10 + num_add, FC, BC)
+        LCD_Photo_wb(56, 0, 24, 33, CPU % 10 + num_add, FC, BC)
+        if RAM >= 100:
+            LCD_Photo_wb(104, 0, 8, 33, 10 + num_add, FC, BC)
+            RAM = RAM % 100
+        else:
+            LCD_Photo_wb(104, 0, 8, 33, 11 + num_add, FC, BC)
+        LCD_Photo_wb(112, 0, 24, 33, RAM // 10 + num_add, FC, BC)
+        LCD_Photo_wb(136, 0, 24, 33, RAM % 10 + num_add, FC, BC)
+        # V1.48: 右下 -> 实时网速(收发合计)÷10
+        if WIFI >= 100:
+            LCD_Photo_wb(104, 47, 8, 33, 10 + num_add, FC, BC)
+            WIFI = WIFI % 100
+        else:
+            LCD_Photo_wb(104, 47, 8, 33, 11 + num_add, FC, BC)
+        LCD_Photo_wb(112, 47, 24, 33, WIFI // 10 + num_add, FC, BC)
+        LCD_Photo_wb(136, 47, 24, 33, WIFI % 10 + num_add, FC, BC)
+        # V1.48: 左下 -> 磁盘读写活动率
+        if DISK >= 100:
+            LCD_Photo_wb(24, 47, 8, 33, 10 + num_add, FC, BC)
+            DISK = DISK % 100
+        else:
+            LCD_Photo_wb(24, 47, 8, 33, 11 + num_add, FC, BC)
+        LCD_Photo_wb(32, 47, 24, 33, DISK // 10 + num_add, FC, BC)
+        LCD_Photo_wb(56, 47, 24, 33, DISK % 10 + num_add, FC, BC)
+        return None
+
+
+# ---- show_Photo1 ----
+def show_Photo1():
+    global State_change
+    FC = BLUE
+    BC = BLACK
+    if State_change == 1:
+        State_change = 0
+        LCD_Photo(0, 0, 160, 80, 3926)
+    if State_change == 0:
+        time.sleep(0.2)
+        return None
+
+
+# ---- show_PC_time ----
+# V1.48: 7 段数码管（纯色块绘制，零字库依赖），用于角落小秒
+# 数字 5×9 像素；段 a~g 的 (dx,dy,w,h)：
+_SEG_COORD = {
+    'a': (1, 0, 3, 1), 'b': (4, 1, 1, 3), 'c': (4, 5, 1, 3),
+    'd': (1, 8, 3, 1), 'e': (0, 5, 1, 3), 'f': (0, 1, 1, 3),
+    'g': (1, 4, 3, 1),
+}
+_SEG_MAP = {
+    0: 'abcdef', 1: 'bc', 2: 'abged', 3: 'abgcd', 4: 'fgbc',
+    5: 'afgcd', 6: 'afgecd', 7: 'abc', 8: 'abcdefg', 9: 'abfgcd',
+}
+
+
+def _draw_7seg(x, y, digit, color, bg):
+    """用 LCD_Color_set 画一个 5×9 的 7 段数字。先画背景块覆盖旧值，再点亮段。"""
+    LCD_Color_set(x, y, 5, 9, bg)
+    for seg in _SEG_MAP.get(digit, ''):
+        dx, dy, w, h = _SEG_COORD[seg]
+        LCD_Color_set(x + dx, y + dy, w, h, color)
+
+
+def _draw_clock_hms(h, m, s, FC, bg_page, num_add):
+    """V1.48：显示秒时同屏两种字号——时/分大字 24×40，秒 16×27（宽高均为 2/3）。
+
+    依据 MSU2 开发指南第 22 章：LCD_Photo_wb_MIX 传入的宽高必须与所存
+    单色字模的实际尺寸一致，否则设备按错误宽度解读位图 → 字形错位变形。
+
+    三段字模（由 gen_ascii_font_bin 生成，尺寸与这里严格对应，均 1:1 显示）：
+      段B 页 3651+128+digit : 24×40 → 时/分（大字）
+      段C 页 3651+138+digit : 16×27 → 秒（宽高均为时分的 2/3）
+    时/分上移一行；秒在下一行、右缘对齐分钟右缘。MIX 自动恢复背景，无残留。
+    """
+    _DW, _DH = 24, 40          # 时/分：字模与显示同为 24×40（1:1，大字）
+    _SW, _SH = 16, 27          # 秒：字模与显示同为 16×27（宽高均为时分 2/3）
+    _CW = 6                    # 冒号宽（纯色块）
+    _GAP = 2                   # 字符间距
+    _y = 4                     # 时/分上移（顶部留白）
+
+    def _digit_big(_x, _y, _d):
+        # 段B：24×40 字模 1:1 显示，宽高与字模一致 → 不变形
+        LCD_Photo_wb_MIX(_x, _y, _DW, _DH, num_add + 128 + _d, FC, bg_page)
+
+    def _digit_sec(_x, _y, _d):
+        # 段C：16×27 字模 1:1 显示，数字 0~9 顺序存放
+        LCD_Photo_wb_MIX(_x, _y, _SW, _SH, num_add + 138 + _d, FC, bg_page)
+
+    def _colon(_x, _y, _h):
+        # 上下两个方点，落在数字高度的上 1/3 与下 1/3
+        LCD_Color_set(_x, _y + _h // 3, _CW, _CW, FC)
+        LCD_Color_set(_x, _y + _h * 2 // 3 - _CW, _CW, _CW, FC)
+
+    # --- 时:分 一行，居中 ---
+    _row_w = 4 * _DW + _CW + 5 * _GAP
+    x = (160 - _row_w) // 2
+    _digit_big(x, _y, h // 10); x += _DW + _GAP
+    _digit_big(x, _y, h % 10);  x += _DW + _GAP
+    _colon(x, _y, _DH);         x += _CW + _GAP
+    _digit_big(x, _y, m // 10); x += _DW + _GAP
+    _digit_big(x, _y, m % 10)
+    _min_right = x + _DW             # 分钟最右数字右缘
+
+    # --- 秒：下一行，右缘对齐分钟右缘，宽高均为时分 2/3 ---
+    _ys = _y + _DH + 2
+    _sw_row = 2 * _SW + _GAP
+    sx = _min_right - _sw_row
+    _digit_sec(sx, _ys, s // 10)
+    _digit_sec(sx + _SW + _GAP, _ys, s % 10)
+
+
+def show_PC_time():
+    global State_change, SHOW_SECONDS
+    # 时钟颜色跟随颜色选择器；color_use 为 0(未初始化)时回退蓝色
+    FC = color_use if color_use else BLUE
+    photo_add = 3826
+    num_add = 3651
+    if State_change == 1:
+        State_change = 0
+        LCD_Photo(0, 0, 160, 80, photo_add)
+    if State_change == 0:
+        now = datetime.now()
+        time_h = int(now.hour)
+        time_m = int(now.minute)
+        time_S = int(now.second)
+        if SHOW_SECONDS:
+            # V1.48: 同屏两种字号，时/分大字 24×40 + 秒 16×27
+            _draw_clock_hms(time_h, time_m, time_S, FC, photo_add, num_add)
+        else:
+            # 不显示秒：32×64 原生大字（段A），整体居中。
+            # 修复":"遮盖：原布局 x=8,40,64,88,120 中":"与相邻数字间距仅
+            # 24px < 字宽 32px，":"字符会覆盖时/分数字右缘。改为冒号用色块、
+            # 4 个数字间距严格 32px(=字宽)不重叠：4*32+冒号16=144, 居中 x0=8。
+            _DX, _COLON_W = 32, 16
+            _x0 = (160 - (4 * _DX + _COLON_W)) // 2   # = 8
+            LCD_ASCII_32X64_MIX(_x0, 8, chr(time_h // 10 + 48), FC, photo_add, num_add)
+            LCD_ASCII_32X64_MIX(_x0 + _DX, 8, chr(time_h % 10 + 48), FC, photo_add, num_add)
+            # 冒号：上下两个色块，落在数字高度上 1/3 与下 1/3（不占 32px 字宽）
+            _cxs = _x0 + 2 * _DX + (_COLON_W - 6) // 2
+            LCD_Color_set(_cxs, 8 + 64 // 3, 6, 6, FC)
+            LCD_Color_set(_cxs, 8 + 64 * 2 // 3 - 6, 6, 6, FC)
+            LCD_ASCII_32X64_MIX(_x0 + 2 * _DX + _COLON_W, 8, chr(time_m // 10 + 48), FC, photo_add, num_add)
+            LCD_ASCII_32X64_MIX(_x0 + 3 * _DX + _COLON_W, 8, chr(time_m % 10 + 48), FC, photo_add, num_add)
+        time.sleep(0.2)
+        return None
+
+
+# ---- Screen_Date_Process ----  (按原始字节码逐条重建; 已通过等价性验证 T3/T3b)
+def Screen_Date_Process(Photo_data):
+    Photo_data_use = Photo_data
+    hex_use = bytearray()
+    for j in range(0, size_USE_X1 * size_USE_Y1 // 128):
+        data_w = Photo_data_use[:128]
+        Photo_data_use = Photo_data_use[128:]
+        cmp_use = []
+        for i in range(0, 64):
+            cmp_use.append(data_w[i * 2 + 0] * 65536 + data_w[i * 2 + 1])
+        result = max(set(cmp_use), key=cmp_use.count)   # 块内众数 = 背景色(32位)
+        hex_use.append(2)
+        hex_use.append(4)
+        color_ram = result
+        hex_use.append(color_ram >> 24)
+        color_ram %= 16777216
+        hex_use.append(color_ram >> 16)
+        color_ram %= 65536
+        hex_use.append(color_ram >> 8)
+        hex_use.append(color_ram % 256)
+        for i in range(0, 64):
+            if data_w[i * 2 + 0] * 65536 + data_w[i * 2 + 1] != result:
+                hex_use.append(4)
+                hex_use.append(i)
+                hex_use.append(data_w[i * 2 + 0] >> 8)
+                hex_use.append(data_w[i * 2 + 0] % 256)
+                hex_use.append(data_w[i * 2 + 1] >> 8)
+                hex_use.append(data_w[i * 2 + 1] % 256)
+        hex_use.append(2)
+        hex_use.append(3)
+        hex_use.append(8)
+        hex_use.append(1)
+        hex_use.append(0)
+        hex_use.append(0)
+    if size_USE_X1 * size_USE_Y1 * 2 % 256 != 0:
+        data_w = Photo_data_use[:]
+        for i in range(size_USE_X1 * size_USE_Y1 * 2 % 256, 256):
+            data_w.append(65535)
+        for i in range(0, 64):
+            hex_use.append(4)
+            hex_use.append(i)
+            hex_use.append(data_w[i * 2 + 0] >> 8)
+            hex_use.append(data_w[i * 2 + 0] % 256)
+            hex_use.append(data_w[i * 2 + 1] >> 8)
+            hex_use.append(data_w[i * 2 + 1] % 256)
+        hex_use.append(2)
+        hex_use.append(3)
+        hex_use.append(8)
+        hex_use.append(0)
+        hex_use.append(size_USE_X1 * size_USE_Y1 * 2 % 256)
+        hex_use.append(0)
+    return hex_use
+
+# ---- Screen_Date_get ----  (按字节码 offset 300/1494 校正: while True 外层, 压缩在双循环外)
+def Screen_Date_get():
+    global G_screnn0, G_screnn0_OK, G_screnn1, G_screnn1_OK, size_USE_X1, size_USE_Y1
+    print('截图线程创建成功')
+    size_PC = pyautogui.size()
+    size_mode = 0
+    if size_mode == 0:
+        if size_PC.width >= size_PC.height * 2:
+            size_USE_X1 = 160
+            size_USE_Y1 = 160 * size_PC.height // size_PC.width
+        else:
+            size_USE_X1 = 160
+            size_USE_Y1 = 80
+    elif size_mode == 1:
+        if size_PC.height * 2 >= size_PC.width:
+            size_USE_X1 = 80 * size_PC.width // size_PC.height
+            size_USE_Y1 = 80
+        else:
+            size_USE_X1 = 160
+            size_USE_Y1 = 80
+    elif size_mode == 2:
+        size_USE_X1 = 160
+        size_USE_Y1 = 80
+    while True:
+        if G_screnn0_OK == 0 or G_screnn1_OK == 0:
+            u_time1 = time.time()
+            hex_16RGB = []
+            im = pyautogui.screenshot()
+            if size_mode == 0:
+                if size_PC.width >= size_PC.height * 2:
+                    im1 = im.resize((size_USE_X1, size_USE_Y1))
+                else:
+                    im1 = im.resize((160, 160 * size_PC.height // size_PC.width))
+                    im1 = im1.crop((0, (160 * size_PC.height // size_PC.width - 80) // 2, 160, (160 * size_PC.height // size_PC.width - 80) // 2 + 80))
+            elif size_mode == 1:
+                if size_PC.height * 2 >= size_PC.width:
+                    im1 = im.resize((size_USE_X1, size_USE_Y1))
+                else:
+                    im1 = im.resize((80 * size_PC.width // size_PC.height, 80))
+                    im1 = im1.crop(((80 * size_PC.width // size_PC.height - 160) // 2, 0, (80 * size_PC.width // size_PC.height - 160) // 2 + 160, 80))
+            elif size_mode == 2:
+                im1 = im.resize((size_USE_X1, size_USE_Y1))
+            im2 = im1.load()
+            for y in range(0, size_USE_Y1):
+                for x in range(0, size_USE_X1):
+                    hex_16RGB.append((im2[(x, y)][0] >> 3) << 11 | (im2[(x, y)][1] >> 2) << 5 | im2[(x, y)][2] >> 3)
+            # 双循环结束后, 只调用一次差量压缩 (字节码 offset 1494)
+            if G_screnn0_OK == 0:
+                G_screnn0 = Screen_Date_Process(hex_16RGB)
+                G_screnn0_OK = 1
+            elif G_screnn1_OK == 0:
+                G_screnn1 = Screen_Date_Process(hex_16RGB)
+                G_screnn1_OK = 1
+            u_time1 = time.time() - u_time1
+            print('截屏耗时' + str(u_time1))
+        time.sleep(0.001)
+
+# ---- show_PC_Screen ----
+def show_PC_Screen():
+    global Device_State, G_screnn0_OK, G_screnn1_OK, Screen_Error, State_change
+    if State_change == 1:
+        State_change = 0
+        Screen_Error = 0
+        LCD_ADD((160 - size_USE_X1) // 2, (80 - size_USE_Y1) // 2, size_USE_X1, size_USE_Y1)
+    if State_change == 0:
+        if G_screnn0_OK == 1 or G_screnn1_OK == 1:
+            u_time = time.time()
+            if G_screnn0_OK == 1:
+                SER_Write(G_screnn0)
+                G_screnn0_OK = 0
+            elif G_screnn1_OK == 1:
+                SER_Write(G_screnn1)
+                G_screnn1_OK = 0
+            u_time = time.time() - u_time
+            Screen_Error = 0
+        else:
+            Screen_Error = Screen_Error + 1
+            if Screen_Error > 1000:
+                Device_State = 0
+                _CAPTURE_STOP.set()
+
+
+                try:
+                    Thread1.start()
+                except:
+                    print('警告,无法创建截图线程')
+
+                time.sleep(0.001)
+                return None
+            return None
+
+
+# ---- UI_Page ----
+def UI_Page():
+    """设计图版界面：顶部紧凑信息区 + 中部大日志区 + 底部烧写区。
+
+    顶部两行：设备状态/显示状态下拉/确认；设备当前状态【】/切换显示方向；
+             RGB 三滑杆横排 + 颜色预览；设置/投屏来源/刷新。
+    交互逻辑保持不变：状态下拉直选 + 确认切换 + 当前状态【】标识 +
+            设置显隐烧写区；颜色滑杆仅『PC状态自选色』可用；
+            投屏来源(显示器或应用窗体)仅『PC投屏』可用。
+    """
+    global s1, s2, s3, Label1, Label2, Label3, Label4, Label5, Label6, Label7, Label8, Text1
+    global UI_STATE_COMBO, UI_STATE_LABEL, UI_CONFIRM_BTN, UI_SETTINGS_BTN
+    global UI_BURN_WIDGETS, UI_BURN_VISIBLE, _SOURCE_COMBO, _SOURCE_BTN
+    global UI_ROOT, _UI_RUNNING, Show_W, Show_H
+    root = tk.Tk()
+    root.title('USB屏幕助手 V1.48  ·  60fps  ·  状态可选')
+    size_show = pyautogui.size()
+    Show_X = int(size_show.width / 2) - int(Show_W / 2)
+    Show_Y = int(size_show.height / 2) - int(Show_H / 2)
+    root.geometry(str(Show_W) + 'x' + str(Show_H) + '+' + str(Show_X) + '+' + str(Show_Y))
+    root.resizable(False, False)
+    root.configure(bg='#F4F5F7')
+
+    # UI 线程基础设施：暴露根窗口 + 存活标志 + 关闭协议
+    UI_ROOT = root
+
+    def _on_window_close():
+        global _UI_RUNNING
+        _UI_RUNNING = False
+        _APP_RUNNING[0] = False      # 停止 TIM1 递归定时器链
+        _CAPTURE_STOP.set()          # 停止采集线程
+        wgc_stop()                   # 释放 WGC 捕获会话(若开启)
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        # 强制退出整个进程：主循环可能卡在 comports()/串口读取，
+        # sys.exit() 只在主线程抛 SystemExit 且会被非 daemon 线程阻塞；
+        # os._exit(0) 直接终止进程，彻底避免"窗口关闭但后台残留"。
+        os._exit(0)
+    root.protocol('WM_DELETE_WINDOW', _on_window_close)
+
+    FONT = ('Microsoft YaHei', 9)
+    FONT_B = ('Microsoft YaHei', 10, 'bold')
+    SEL_BTN = dict(height=1, width=14, font=FONT, relief='groove',
+                   bg='#FFFFFF', activebackground='#E6EEF9')
+    ACT_BTN = dict(height=1, width=12, font=FONT, relief='groove',
+                   bg='#FFFFFF', activebackground='#E6EEF9')
+    LBL = dict(font=FONT, bg='#F4F5F7', anchor='w')
+
+    # ===== 布局：基于 Show_W/Show_H 动态计算，控件横向/纵向撑满窗口 =====
+    M = 16                              # 外边距
+    CW = Show_W - 2 * M                 # 内容宽度 = 768
+    RIGHT_BTN_X = Show_W - M - 110      # 右列按钮统一右对齐
+
+    # ---------- 第 1 行：设备状态 / 显示状态下拉 / 确认 ----------
+    # 标签固定宽度 + 下拉框右移，避免 Windows 微软雅黑较宽时文字被遮盖
+    Label1 = tk.Label(root, text='设备未连接', bg='Red', fg='white',
+                      font=('Microsoft YaHei', 9, 'bold'), width=12)
+    Label1.place(x=M, y=10, width=120, height=28, anchor='w')
+    tk.Label(root, text='显示状态', **LBL).place(x=M + 130, y=17, width=110, anchor='w')
+    UI_STATE_COMBO = ttk.Combobox(root, values=STATE_NAMES, state='readonly',
+                                  width=18, font=FONT)
+    UI_STATE_COMBO.place(x=M + 290, y=10, width=220, height=28, anchor='w')
+    UI_STATE_COMBO.current(0)
+
+    def _on_confirm():
+        global State_machine, State_change
+        sel = UI_STATE_COMBO.current()
+        if sel < 0:
+            sel = 0
+        State_machine = sel
+        State_change = 1
+        print(f'确认切换显示状态 => 【{STATE_NAMES[sel]}】')
+
+    UI_CONFIRM_BTN = tk.Button(root, text='确认', command=_on_confirm, **ACT_BTN)
+    UI_CONFIRM_BTN.place(x=RIGHT_BTN_X, y=12, width=110, height=28, anchor='w')
+
+    # ---------- 第 2 行：设备当前状态【】 / 切换显示方向 ----------
+    UI_STATE_LABEL = tk.Label(root, text='设备当前：【动图屏保】',
+                              font=FONT_B, fg='#1B5E20', bg='#F4F5F7', anchor='w')
+    UI_STATE_LABEL.place(x=M, y=52, anchor='w')
+    tk.Button(root, text='切换显示方向', command=LCD_Change,
+              height=1, width=15, font=FONT, relief='groove',
+              bg='#FFFFFF', activebackground='#E6EEF9').place(
+                  x=Show_W - M - 140, y=52, width=140, height=28, anchor='w')
+
+    # ---------- 第 3 行：RGB 三滑杆横排 + 颜色预览 ----------
+    _scale_y = 90
+    _scale_len = 180
+    s1 = Scale(root, from_=0, to=31, resolution=1, troughcolor='Red',
+               orient=HORIZONTAL, length=_scale_len, bg='#F4F5F7')
+    s1.place(x=M, y=_scale_y, anchor='w'); s1.set(31)
+    s2 = Scale(root, from_=0, to=63, resolution=1, troughcolor='Green',
+               orient=HORIZONTAL, length=_scale_len, bg='#F4F5F7')
+    s2.place(x=M + 200, y=_scale_y, anchor='w'); s2.set(0)
+    s3 = Scale(root, from_=0, to=31, resolution=1, troughcolor='Blue',
+               orient=HORIZONTAL, length=_scale_len, bg='#F4F5F7')
+    s3.place(x=M + 400, y=_scale_y, anchor='w'); s3.set(0)
+    Label2 = tk.Label(root, text='', bg='Red', width=4, relief='ridge')
+    Label2.place(x=M + 590, y=100, width=60, height=42, anchor='w')
+
+    # ---------- 第 4 行：设置 / 投屏来源 / 刷新（显示器 + 应用窗体） ----------
+    UI_SETTINGS_BTN = tk.Button(root, text='设置 ▾', command=lambda: _toggle_burn(), **ACT_BTN)
+    UI_SETTINGS_BTN.place(x=M, y=144, width=120, height=28, anchor='w')
+    tk.Label(root, text='投屏来源', **LBL).place(x=M + 130, y=151, width=110, anchor='w')
+    try:
+        init_display_capture(CAPTURE_BACKEND)
+        _sources = enumerate_capture_sources(display_capture._mss_mod)
+        _labels = [lab for _, lab in _sources]
+    except Exception as e:
+        print(f'投屏来源枚举失败: {e}')
+        _sources = [({'kind': 'monitor', 'index': 0, 'hwnd': 0, 'title': '全部屏幕'}, '全部屏幕'),
+                    ({'kind': 'monitor', 'index': 1, 'hwnd': 0, 'title': '主屏'}, '主屏')]
+        _labels = [lab for _, lab in _sources]
+
+    _var = tk.StringVar()
+    _SOURCE_COMBO = ttk.Combobox(root, textvariable=_var, values=_labels,
+                                 state='readonly', width=18, font=FONT)
+    _SOURCE_COMBO.place(x=M + 290, y=144, width=150, height=28, anchor='w')
+
+    # 抗遮挡开关：默认关闭；开启后 WGC(系统级,不受遮挡) → PrintWindow → 置前抓屏
+    _ANTI_VAR = tk.IntVar(value=0)
+
+    def _on_anti_toggle():
+        on = _ANTI_VAR.get()
+        set_anti_occlusion(on)
+        if not on:
+            wgc_stop()          # 关闭抗遮挡时立即释放 WGC 会话
+        print('窗体投屏抗遮挡: %s' % ('开启(WGC优先)' if on else '关闭(按矩形抓屏)'))
+
+    tk.Checkbutton(root, text='抗遮挡', variable=_ANTI_VAR,
+                   command=_on_anti_toggle,
+                   font=FONT, bg='#F4F5F7', activebackground='#F4F5F7',
+                   anchor='w').place(x=M + 450, y=146, width=88, height=28, anchor='w')
+    set_anti_occlusion(_ANTI_VAR.get())
+    print('窗体投屏抗遮挡: 关闭(按矩形抓屏)')
+
+    # V1.48 纯歌词黑底：透明歌词窗(eslyric 等)按 alpha 合成到黑底，去掉背后画面
+    _LYRICS_VAR = tk.IntVar(value=0)
+
+    def _on_lyrics_toggle():
+        on = _LYRICS_VAR.get()
+        set_lyrics_black(on)
+        print('纯歌词黑底: %s' % ('开启(透明处归黑底)' if on else '关闭(保留原画面)'))
+
+    tk.Checkbutton(root, text='歌词黑底', variable=_LYRICS_VAR,
+                   command=_on_lyrics_toggle,
+                   font=FONT, bg='#F4F5F7', activebackground='#F4F5F7',
+                   anchor='w').place(x=M + 542, y=146, width=100, height=28, anchor='w')
+    set_lyrics_black(_LYRICS_VAR.get())
+
+    def _on_source_select(event=None):
+        sel = _SOURCE_COMBO.current()
+        if 0 <= sel < len(_sources):
+            s = _sources[sel][0]
+            if s is None:                 # 分组分隔行：忽略
+                return
+            set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
+            print(f'投屏源切换为 {_labels[sel]}')
+            if s['kind'] == 'window':
+                # V1.48: 窗体投屏自动开启抗遮挡(WGC)，被遮盖也能继续显示。
+                if not get_anti_occlusion():
+                    _ANTI_VAR.set(1)
+                    set_anti_occlusion(True)
+                    print('窗体投屏已自动开启抗遮挡(WGC)：被遮盖仍可正常显示')
+                else:
+                    print('抗遮挡已开启(WGC优先)：被遮盖仍可正常显示')
+                # V1.48: 透明/工具窗体(eslyric 歌词窗等)自动开启纯歌词黑底，
+                # 去掉背后画面；普通应用窗体关闭，保留原样。
+                is_lyrics = bool(s.get('lyrics'))
+                if is_lyrics and not get_lyrics_black():
+                    _LYRICS_VAR.set(1)
+                    set_lyrics_black(True)
+                    print('透明歌词窗已自动开启纯歌词黑底：透明处归黑底')
+                elif not is_lyrics and get_lyrics_black():
+                    _LYRICS_VAR.set(0)
+                    set_lyrics_black(False)
+                    print('普通窗体已关闭纯歌词黑底：保留原画面')
+                # V1.48: 歌词窗绝不置前——会抢焦点、破坏 eslyric「切换应用
+                # 自动隐藏歌词」的正常行为；普通窗体保留一次性置前让用户看到目标。
+                if not is_lyrics:
+                    bring_window_to_front(s['hwnd'])
+                else:
+                    print('歌词窗不置前：保留其自动隐藏行为，避免抢焦点白闪')
+            else:
+                # 切回显示器：WGC 只对窗体有用，主动释放会话；歌词黑底只用于窗体
+                wgc_stop()
+                if get_lyrics_black():
+                    _LYRICS_VAR.set(0)
+                    set_lyrics_black(False)
+
+    def _on_refresh():
+        nonlocal _sources, _labels
+        old = get_capture_source()
+        try:
+            if display_capture is not None:
+                display_capture.refresh()
+            _sources = enumerate_capture_sources(
+                display_capture._mss_mod if display_capture else None)
+            _labels = [lab for _, lab in _sources]
+            _SOURCE_COMBO['values'] = _labels
+            # 保留原选择：kind + hwnd/index 精确匹配
+            keep = next((i for i, (s, _) in enumerate(_sources)
+                         if s and s['kind'] == old['kind'] and
+                         ((s['kind'] == 'window' and s['hwnd'] == old['hwnd']) or
+                          (s['kind'] == 'monitor' and s['index'] == old['index']))), -1)
+            if keep < 0:
+                # 原目标已消失：回退到主屏
+                keep = next((i for i, (s, _) in enumerate(_sources)
+                             if s and s['kind'] == 'monitor' and s['index'] == 1),
+                            next((i for i, (s, _) in enumerate(_sources) if s), 0))
+            s = _sources[keep][0]
+            _SOURCE_COMBO.current(keep)
+            set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
+            _nwin = sum(1 for s, _ in _sources if s and s['kind'] == 'window')
+            print(f'投屏来源已刷新：显示器 + {_nwin} 个应用窗体')
+        except Exception as e:
+            print(f'刷新投屏来源失败: {e}')
+
+    _SOURCE_COMBO.bind('<<ComboboxSelected>>', _on_source_select)
+    _init_idx = next((i for i, (s, _) in enumerate(_sources)
+                      if s and s['kind'] == 'monitor' and s['index'] == 1),
+                     next((i for i, (s, _) in enumerate(_sources) if s), 0))
+    _SOURCE_COMBO.current(_init_idx)
+    _s0 = _sources[_init_idx][0]
+    set_capture_source(_s0['kind'], _s0['index'], _s0['hwnd'], _s0['title'])
+    _SOURCE_BTN = tk.Button(root, text='刷新', command=_on_refresh, **ACT_BTN)
+    _SOURCE_BTN.place(x=RIGHT_BTN_X, y=144, width=110, height=28, anchor='w')
+
+    # ---------- 中部：日志区（横向撑满，整体下移拉开与第4行间距） ----------
+    tk.Label(root, text='日志输出', **LBL).place(x=M, y=188, anchor='w')
+    # 清除日志按钮与标题同行，右对齐，避免占用正文区
+    tk.Button(root, text='清除日志', command=lambda: Text1.delete(1.0, END),
+              **ACT_BTN).place(x=Show_W - M - 88, y=184, width=84, height=24, anchor='w')
+    _log_h = 210
+    _log_y = 210
+    Text1 = tk.Text(root, font=('Consolas', 9), relief='sunken', bg='white', wrap='word')
+    Text1.place(x=M, y=_log_y, width=CW - 20, height=_log_h)
+    _scroll = tk.Scrollbar(root, command=Text1.yview)
+    _scroll.place(x=M + CW - 16, y=_log_y, width=16, height=_log_h)
+    Text1.config(yscrollcommand=_scroll.set)
+    Text1.delete(1.0, END)
+    # 控件就绪后安装日志桥：此后所有 print 同步显示在日志区
+    _install_gui_log()
+
+    # ---------- 底部：烧写功能区（设置按钮显隐，四行纵向均匀分布） ----------
+    UI_BURN_WIDGETS = []
+
+    def _burn(w, **kw):
+        w._msu2_place = dict(kw)
+        if UI_BURN_VISIBLE:
+            w.place(**kw)
+        else:
+            w.place_forget()
+        UI_BURN_WIDGETS.append(w)
+        return w
+
+    def _toggle_burn():
+        global UI_BURN_VISIBLE
+        UI_BURN_VISIBLE = not UI_BURN_VISIBLE
+        for w in UI_BURN_WIDGETS:
+            if UI_BURN_VISIBLE:
+                w.place(**w._msu2_place)
+            else:
+                w.place_forget()
+        UI_SETTINGS_BTN.config(text='设置 ▴' if UI_BURN_VISIBLE else '设置 ▾')
+
+    _burn_y0 = 430
+    _burn_row_h = 32
+
+    # 通用「文件浏览行」：左侧路径显示 | 中间选择按钮 | 右侧烧写按钮
+    def _file_row(_y, _name, _pick, _write, _lblname):
+        _lab = tk.Label(root, width=25, font=FONT, bg='white', anchor='w')
+        _burn(_lab, x=M, y=_y, width=240, height=26, anchor='w')
+        globals()[_lblname] = _lab
+        _burn(tk.Button(root, text='选择' + _name, command=_pick, **SEL_BTN),
+              x=M + 300, y=_y, width=140, height=26, anchor='w')
+        _burn(tk.Button(root, text='烧写', command=_write, **ACT_BTN),
+              x=RIGHT_BTN_X, y=_y, width=110, height=26, anchor='w')
+
+    # ---- 行0：时钟背景 ----
+    _file_row(_burn_y0 + 0 * _burn_row_h, '时钟背景',
+              Get_Photo_Path1, Writet_Photo_Path1, 'Label3')
+
+    # ---- 行1：电子时钟字体选择（紧跟时钟背景行下方，与其他行同栏同款）----
+    #   Label8 显示当前字体名 | 「选择字体」按钮 | 秒数单选 | 「烧写」
+    _yf = _burn_y0 + 1 * _burn_row_h
+    Label8 = tk.Label(root, text='', width=25, font=FONT, bg='white', anchor='w')
+    _burn(Label8, x=M, y=_yf, width=240, height=26, anchor='w')
+
+    _font_popup = [None]
+
+    def _close_font_popup():
+        if _font_popup[0] is not None:
+            try:
+                _font_popup[0].destroy()
+            except Exception:
+                pass
+            _font_popup[0] = None
+
+    def _open_font_popup():
+        global FONT_ITEMS
+        if _font_popup[0] is not None:
+            _close_font_popup()
+            return
+        if not FONT_ITEMS:
+            FONT_ITEMS = _build_font_items()   # 懒加载：打开下拉时才枚举本机字体
+        top = tk.Toplevel(root)
+        top.overrideredirect(True)
+        top.attributes('-topmost', True)
+        top.geometry('+%d+%d' % (root.winfo_rootx() + M + 300,
+                                 root.winfo_rooty() + _yf + 26))
+        _font_popup[0] = top
+        _fw, _row_h, _vis = 420, 30, 11
+        _total = len(FONT_ITEMS)
+        _h = _vis * _row_h if _total else 34
+        c = tk.Canvas(top, width=_fw, height=_h, bg='white', highlightthickness=1,
+                      highlightbackground='#C9CDD4')
+        c.pack(side='left', fill='y')
+        _sb = tk.Scrollbar(top, command=c.yview)
+        _sb.pack(side='right', fill='y')
+        # V1.48 性能核心：下拉列表只创建"可见行"的画布项（约 11 行），
+        # 滚动时复用这些项刷新内容。旧版一次创建全部 334 项并给每项指定
+        # 不同字体，Tk 需同时加载数百个字体 -> 卡死数秒。
+        _slots = []
+        for _j in range(_vis):
+            _bg = c.create_rectangle(0, 0, _fw, _row_h, fill='white', outline='')
+            _pre = c.create_text(8, _row_h // 2, text='', font=FONT,
+                                 anchor='w', fill='#222')
+            _nm = c.create_text(_fw - 8, _row_h // 2, text='',
+                                font=('Microsoft YaHei', 8), anchor='e', fill='#888')
+            _slots.append((_bg, _pre, _nm))
+
+        def _refresh():
+            _top = int(c.canvasy(0)) // _row_h
+            for _j, (_bg, _pre, _nm) in enumerate(_slots):
+                _idx = _top + _j
+                _y = _idx * _row_h
+                c.coords(_bg, 0, _y, _fw, _y + _row_h)
+                c.coords(_pre, 8, _y + _row_h // 2)
+                c.coords(_nm, _fw - 8, _y + _row_h // 2)
+                c.itemconfig(_bg, fill=('#F7F8FA' if _idx % 2 else 'white'))
+                if 0 <= _idx < _total:
+                    _fam, _path = FONT_ITEMS[_idx]
+                    # 每个可见选项直接用该字体显示 1234567890
+                    c.itemconfig(_pre, text='1234567890', font=(_fam, 14))
+                    c.itemconfig(_nm, text=(_fam + ('' if _path else '  (无)'))[:22])
+                    for _it in (_bg, _pre, _nm):
+                        c.itemconfig(_it, state='normal')
+                else:
+                    c.itemconfig(_pre, text='')
+                    c.itemconfig(_nm, text='')
+                    for _it in (_bg, _pre, _nm):
+                        c.itemconfig(_it, state='hidden')
+
+        c.configure(scrollregion=(0, 0, _fw, max(_row_h, _total * _row_h)))
+        c.configure(yscrollcommand=lambda a, b: (_sb.set(a, b), _refresh()))
+        if _total:
+            _refresh()
+        else:
+            c.itemconfig(_slots[0][1], text='未找到本机字体')
+
+        def _pick_font(event):
+            _idx = int(c.canvasy(event.y)) // _row_h
+            if 0 <= _idx < _total:
+                _fam, _path = FONT_ITEMS[_idx]
+                Set_clock_font(_fam, _path)
+                _close_font_popup()
+
+        c.bind('<Button-1>', _pick_font)
+        c.bind('<MouseWheel>', lambda e: c.yview_scroll(-1 if e.delta > 0 else 1, 'units'))
+        c.bind('<Button-4>', lambda e: c.yview_scroll(-1, 'units'))
+        c.bind('<Button-5>', lambda e: c.yview_scroll(1, 'units'))
+
+        def _dismiss_root_click(event):
+            _close_font_popup()
+            root.unbind('<Button-1>', _dismiss_id)
+
+        _dismiss_id = root.bind('<Button-1>', _dismiss_root_click)
+        top.bind('<FocusOut>', lambda e: root.after(120, _close_font_popup))
+
+    # 正常样式的「选择字体」按钮（与其他文件浏览按钮同款，不再灰色不可选）
+    _burn(tk.Button(root, text='选择字体', command=_open_font_popup, **SEL_BTN),
+          x=M + 300, y=_yf, width=140, height=26, anchor='w')
+    # V1.48: radio 改为单个复选框「显示秒数」，默认不选中
+    _sec_var = tk.IntVar(value=0)
+    _burn(tk.Checkbutton(root, text='显示秒数', variable=_sec_var,
+                         command=lambda: Set_show_seconds(_sec_var.get()),
+                         font=FONT, bg='#F4F5F7', anchor='w'),
+          x=M + 450, y=_yf, width=110, height=26, anchor='w')
+    _burn(tk.Button(root, text='烧写', command=Writet_clock_font, **ACT_BTN),
+          x=RIGHT_BTN_X, y=_yf, width=110, height=26, anchor='w')
+
+    # ---- 行2~4：闪存固件 / 相册图像 / 动图文件 ----
+    _file_row(_burn_y0 + 2 * _burn_row_h, '闪存固件',
+              Get_Photo_Path2, Writet_Photo_Path2, 'Label4')
+    _file_row(_burn_y0 + 3 * _burn_row_h, '相册图像',
+              Get_Photo_Path3, Writet_Photo_Path3, 'Label5')
+    _file_row(_burn_y0 + 4 * _burn_row_h, '动图文件',
+              Get_Photo_Path4, Writet_Photo_Path4, 'Label6')
+
+    # ---- 行5：PC状态底图行 ----
+    _yb = _burn_y0 + 5 * _burn_row_h
+    Label7 = tk.Label(root, text='', width=25, font=FONT, bg='white', anchor='w')
+    _burn(Label7, x=M, y=_yb, width=240, height=26, anchor='w')
+    _burn(tk.Button(root, text='选择PC状态图', command=Get_BG_custom, **SEL_BTN),
+          x=M + 300, y=_yb, width=140, height=26, anchor='w')
+    _burn(tk.Button(root, text='恢复原图', command=Restore_BG_original, **ACT_BTN),
+          x=RIGHT_BTN_X - 118, y=_yb, width=110, height=26, anchor='w')
+    _burn(tk.Button(root, text='烧写', command=Writet_BG_selected, **ACT_BTN),
+          x=RIGHT_BTN_X, y=_yb, width=110, height=26, anchor='w')
+
+    # ---------- 主线程轮询：当前状态【】标识 + 条件可用 ----------
+    def _sync_ui():
+        # 4a. 执行主线程投递过来的控件更新任务（全部在 UI 线程内运行）
+        try:
+            while True:
+                _fn, _a, _kw = UI_JOB_QUEUE.get_nowait()
+                try:
+                    _fn(*_a, **_kw)
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        # 4a-2. 依据真实 Device_State 主动纠正设备连接指示。
+        # 修复「新程序无法识别设备」：ui_call 在 UI 线程就绪前投递的
+        # "设备已连接"会被静默丢弃（_UI_RUNNING=False 时直接 return False），
+        # 导致设备实际已识别成功、界面却长期停留红色"设备未连接"。
+        # 此处每 150ms 以 Device_State 为准自愈，即使一次性投递丢失也能纠正。
+        try:
+            _want = '设备已连接' if Device_State == 1 else '设备未连接'
+            if Label1 is not None and Label1.cget('text') != _want:
+                Label1.config(text=_want, bg=('GREEN' if Device_State == 1 else 'RED'))
+        except Exception:
+            pass
+        try:
+            cur = State_machine if 0 <= State_machine < len(STATE_NAMES) else 0
+            UI_STATE_LABEL.config(text='设备当前：【%s】' % STATE_NAMES[cur])
+            # V1.48: 颜色选择器仅在「PC状态自选色(2)」与「电子时钟(4)」可用，
+            # 其余状态(动图/默认色/相册/投屏)一律不可用。
+            color_state = 'normal' if cur in (2, 4) else 'disabled'
+            for _sc in (s1, s2, s3):
+                if str(_sc.cget('state')) != color_state:
+                    _sc.config(state=color_state)
+            # V1.48: 刚进入状态2/4时设默认色：
+            #   PC状态自选色(2) -> 红(31,0,0)；电子时钟(4) -> 蓝(0,0,31)
+            if cur != _last_color_state[0]:
+                _last_color_state[0] = cur
+                if cur == 2:
+                    s1.set(31); s2.set(0); s3.set(0)
+                elif cur == 4:
+                    s1.set(0); s2.set(0); s3.set(31)
+            try:
+                _r, _g, _b = int(s1.get()), int(s2.get()), int(s3.get())
+                color_La = '#{:02x}{:02x}{:02x}'.format(_r * 8, _g * 4, _b * 8)
+                Label2.config(bg=color_La)
+                # 缓存 RGB565 合成值供主线程状态机读取（不再跨线程 get 控件）
+                global color_use, State_change
+                _new_color = _r * 2048 + _g * 32 + _b
+                if _new_color != color_use:
+                    color_use = _new_color
+                    State_change = 1   # 颜色变化触发刷新（原主线程逻辑移至此）
+            except Exception:
+                pass
+            src_state = 'readonly' if cur == 5 else 'disabled'
+            if str(_SOURCE_COMBO.cget('state')) != src_state:
+                _SOURCE_COMBO.config(state=src_state)
+            btn_state = 'normal' if cur == 5 else 'disabled'
+            if str(_SOURCE_BTN.cget('state')) != btn_state:
+                _SOURCE_BTN.config(state=btn_state)
+        except Exception:
+            pass
+        root.after(150, _sync_ui)
+    root.after(150, _sync_ui)
+
+    # 窗口尺寸固定为 800x600（居中显示）。
+    # 保留控件边界测量仅用于日志参考，不再覆盖窗口尺寸。
+    try:
+        root.update_idletasks()
+        _max_r = _max_b = 0
+        for _w in root.winfo_children():
+            try:
+                if _w.winfo_manager() == 'place':
+                    _max_r = max(_max_r, _w.winfo_x() + _w.winfo_width())
+                    _max_b = max(_max_b, _w.winfo_y() + _w.winfo_height())
+            except Exception:
+                pass
+        print('窗口固定 %dx%d (控件边界 %dx%d)' % (Show_W, Show_H, _max_r, _max_b))
+    except Exception as _e:
+        print('控件边界测量失败: %s' % _e)
+    _nx = int(size_show.width / 2) - int(Show_W / 2)
+    _ny = int(size_show.height / 2) - int(Show_H / 2)
+    root.geometry('%dx%d+%d+%d' % (Show_W, Show_H, _nx, _ny))
+
+    # 所有控件已创建完毕，此时才允许主线程投递 UI 更新任务
+    _UI_RUNNING = True
+
+    root.mainloop()
+
+# ---- Get_MSN_Device ----  (按反汇编逐条校正)
+def Get_MSN_Device():
+    global ADC_det, Device_State, LCD_Change_now, My_MSN_Data, My_MSN_Device, Screen_Error, State_change, Thread1, hex_code, ser
+    port_list = list(serial.tools.list_ports.comports())
+    Thread1 = threading.Thread(target=capture_loop_60fps, daemon=True)
+    if len(port_list) == 0:
+        if not _NO_DEV_WARNED[0]:
+            print('未检测到串口,请确保设备已连接到电脑')
+            _NO_DEV_WARNED[0] = True
+        ui_call(lambda: Label1.config(text='设备未连接', bg='RED') if Label1 else None)
+        Device_State = 0
+        _CAPTURE_STOP.set()
+        # 关键: 恢复原始程序的无设备等待(原始字节码 time.sleep(1))。
+        # 改造版曾删除此 sleep，导致主循环 1ms 高频调用 comports()/反复开关串口，
+        # 不断重置 USB CDC 设备(MSN/CH32X033)，使其签名广播窗口被反复打断 →
+        # 设备永远无法被识别。sleep(1) 给设备稳定期，插入后下一次枚举即可抓到广播。
+        time.sleep(1)
+        return
+    My_MSN_Device = []
+    My_MSN_Data = []
+    # 诊断日志：严格保持原版遍历行为（外层无 break，不主动关闭探测端口）。
+    # V1.48 曾加"命中即 break + 关闭其他端口"，真机仍断联，故回退到原版行为。
+    print('[诊断] 开始枚举串口 共%d个: %s' % (
+        len(port_list), ','.join(p.name for p in port_list)))
+    for i in range(0, len(port_list)):
+        print('[诊断] 探测端口 %s' % port_list[i].name)
+        try:
+            ser = serial.Serial(port_list[i].name, 19200, timeout=2)
+        except Exception as _e:
+            print(port_list[i].name + '无法打开,请检查是否被其他程序占用')
+            time.sleep(0.1)
+            continue
+        # 记住端口名，串口瞬时失效时 _ser_try_reconnect() 用它原地重连
+        _SER_LAST_PORT[0] = port_list[i].name
+        _ser_ok()
+        time.sleep(0.25)
+        recv = SER_Read()
+        if recv == 0:
+            continue
+        try:
+            recv = recv.decode('gbk')
+        except Exception:
+            continue
+        # 在数据中搜索 "\0MSNxy" 设备签名 (xy 为两个数字字符=版本号)
+        if len(recv) > 5:
+            for n in range(0, len(recv) - 5):
+                if (ord(recv[n]) == 0 and recv[n+1] == 'M' and recv[n+2] == 'S' and recv[n+3] == 'N'
+                        and '0' <= recv[n+4] <= '9' and '0' <= recv[n+5] <= '9'):
+                    version = (ord(recv[n+4]) - 48) * 10 + (ord(recv[n+5]) - 48)
+                    My_MSN_Device.append(MSN_Device(port_list[i].name, version))
+                    print('[诊断] %s 发现MSN签名 v%d' % (port_list[i].name, version))
+                    # 握手: 广播 \0 + b'MSNCN'
+                    hex_code = (0).to_bytes(1, byteorder='little') + b'MSNCN'
+                    SER_Write(hex_code)
+                    time.sleep(0.25)
+                    recv_raw = SER_Read()
+                    print('[诊断] 握手响应 raw=%r' % (recv_raw,))
+                    if recv_raw == 0:
+                        print('MSN设备' + str(len(My_MSN_Device)) + '——' + port_list[i].name + '握手无响应')
+                    else:
+                        try:
+                            recv2 = recv_raw.decode('gbk')
+                        except Exception:
+                            recv2 = ''
+                        if len(recv2) >= 6 and ord(recv2[0]) == 0 and recv2[1:6] == 'MSNCN':
+                            print('MSN设备' + str(len(My_MSN_Device)) + '——' + port_list[i].name + '连接完成')
+                        else:
+                            print('MSN设备' + str(len(My_MSN_Device)) + '无法连接,请检查连接是否正常')
+                    break
+    print('[诊断] 枚举结束 当前ser=%s' % getattr(ser, 'name', 'None'))
+    print('MSN设备数量为' + str(len(My_MSN_Device)) + '个')
+    if len(My_MSN_Device) >= 1:
+        print('[诊断] 设备命中 ser=%s 开始初始化' % getattr(ser, 'name', '?'))
+        _CAPTURE_STOP.clear()
+        _NO_DEV_WARNED[0] = False
+        Device_State = 1
+        State_change = 1
+        Screen_Error = 0
+        Read_M_SFR_Data(256)
+        print('[诊断] 元数据读取完成 条目=%d' % len(My_MSN_Data))
+        Print_MSN_Data()
+        Read_MSN_Data(b'MSN_Status')
+        UID = Read_MSN_Data(b'MSN_UID')
+        try:
+            Thread1.start()
+            print('[诊断] 截图线程已启动')
+        except Exception:
+            _CAPTURE_STOP.set()
+            print('警告,无法创建截图线程')
+        ADC_det = Read_ADC_CH(9)
+        ADC_det = (ADC_det + Read_ADC_CH(9)) / 2
+        ADC_det = ADC_det - 125
+        print('[诊断] ADC_det=%.1f 初始化完成 Device_State=1' % ADC_det)
+        ui_call(lambda: Label1.config(text='设备已连接', bg='GREEN') if Label1 else None)
+        LCD_Change_now = 0
+        # V1.48: 底图改为手动选择/烧写，不再自动回写（与背景/固件/相册/动图一致）
+        # 关键：原版此处清空 Text1，会把诊断日志全部抹掉。
+        # 改为保留日志并打印分隔线，真机才能看到完整识别链路。
+        print('[诊断] ===== 进入状态机，后续断联日志将实时显示 =====')
+    else:
+        print('[诊断] 未命中设备 Device_State=0')
+        Device_State = 0
+
+# ---- MSN_Device_1_State_machine ----
+def MSN_Device_1_State_machine():
+    global LCD_Change_now, State_change, State_machine, color_use, key_eff, key_on, time_out, write_path1, write_path2, write_path3, write_path4, write_bg_flag, bg_file, bg_path, write_font_flag, font_bin_data
+    if LCD_Change_now != LCD_Change_use:
+        LCD_Change_now = LCD_Change_use
+        LCD_State(LCD_Change_now)
+        State_change = 1
+    if write_path1 == 1:
+        Write_Flash_hex_fast(3826, Img_data_use)
+        write_path1 = 0
+        State_change = 1
+    if write_path2 == 1:
+        Write_Flash_Photo_fast(0, photo_path2)
+        write_path2 = 0
+        State_change = 1
+    if write_path3 == 1:
+        Write_Flash_hex_fast(3926, Img_data_use)
+        write_path3 = 0
+        State_change = 1
+    if write_path4 == 1:
+        Write_Flash_hex_fast(0, Img_data_use)
+        write_path4 = 0
+        State_change = 1
+    if write_bg_flag == 1:
+        # V1.48: 烧写 PC 状态底图到 4038 页（7 页 / 1600B），随后强制刷新重绘
+        print('[底图回写] 开始烧写 ' + bg_file + ' -> 4038页 ...')
+        Write_Flash_Photo_fast(4038, bg_file, filepath=bg_path)
+        write_bg_flag = 0
+        State_change = 1
+        print('[底图回写] 烧写完成，切换到 PC状态 即可看到新底图')
+    if write_font_flag == 1:
+        # V1.48: 把生成的三段式时钟字库写到 3651~3798 页（148 页 / 37888B）
+        # 段A 3651~3778=32×64 大字；段B 3779~3788=24×40 时/分；段C 3789~3798=16×27 秒
+        print('[字库烧写] 开始写 三段式时钟字库(32×64/24×40/16×27) -> 3651~3798页 ...')
+        if font_bin_data is not None:
+            for _i in range(len(font_bin_data) // 256):
+                Write_Flash_Page(3651 + _i, font_bin_data[_i * 256:_i * 256 + 256], 1)
+            print('[字库烧写] 完成 %d 页，切到电子时钟即可见新字体' % (len(font_bin_data) // 256))
+        write_font_flag = 0
+        State_change = 1
+    if time_out == 1:
+        time_out = 0
+        # V1.48 按键去抖：原始是"单次低于阈值即 key_on"，串口错位噪声
+        # 会误触发。改为连续 3 次（0.6s）低于阈值才算真正按下，
+        # 且高电平需连续 2 次才认定松开，杜绝状态自动乱跳。
+        _adc_now = Read_ADC_CH(9)
+        if _adc_now < ADC_det:
+            _ADC_LOW_N[0] = _ADC_LOW_N[0] + 1
+            _ADC_HIGH_N[0] = 0
+        else:
+            _ADC_HIGH_N[0] = _ADC_HIGH_N[0] + 1
+            _ADC_LOW_N[0] = 0
+        if _ADC_LOW_N[0] >= 3:
+            if key_on == 0:
+                key_eff = 1
+            key_on = 1
+        elif _ADC_HIGH_N[0] >= 2 and key_on == 1:
+            key_on = 0
+        if key_eff == 1:
+            key_eff = 0
+            State_machine = State_machine + 1
+            if State_machine > 5:
+                State_machine = 0
+            _ADC_LOW_N[0] = 0
+            _ADC_HIGH_N[0] = 0
+            print('[诊断] 按键切换状态 => 【%s】' % STATE_NAMES[State_machine])
+            State_change = 1
+            return None
+        return None
+    if State_machine == 0:
+        show_gif()
+        return None
+    if State_machine == 1:
+        show_PC_state(BLUE, BLACK)
+        return None
+    if State_machine == 2:
+        # color_use / State_change 由 UI 线程的 _sync_ui 检测滑杆变化后更新
+        show_PC_state(color_use, BLACK)
+        return None
+    if State_machine == 3:
+        show_Photo1()
+        return None
+    if State_machine == 4:
+        show_PC_time()
+        return None
+    if State_machine == 5:
+        show_PC_Screen()
+        return None
+
+
+# ==================== 模块入口 / 主循环 (按反汇编重建) ====================
+def _main():
+    global ADC_det, D, Device_State, Screen_Error, State_change, State_machine, Thread1, ser
+    Device_State = 0
+    State_change = 0
+    State_machine = 0
+    Screen_Error = 0
+    D = 0
+    ADC_det = 125
+    # 各类运行标志初始化 (见常量区)
+    Thread1 = threading.Thread(target=capture_loop_60fps, daemon=True)
+    Thread2 = threading.Thread(target=UI_Page, daemon=True)
+    TIM1()                      # 启动 0.2s 周期定时器 (time_out 翻转)
+    try:
+        Thread2.start()
+    except:
+        print('警告,无法创建用户界面')
+    while True:
+        D = D + 1
+        if Thread2.is_alive() == False:
+            _APP_RUNNING[0] = False
+            _CAPTURE_STOP.set()
+            sys.exit(0)
+        # 兜底：设备逻辑任何未预见异常都不得终止主线程，
+        # 否则状态机停摆、界面看似"无响应"（点按钮只改全局变量无人处理）。
+        try:
+            if Device_State == 0:
+                Get_MSN_Device()
+            elif Device_State == 1:
+                MSN_Device_1_State_machine()
+        except Exception as _e:
+            import traceback
+            # 完整堆栈写入日志区：真机断联时可精确定位到哪一行、哪个函数。
+            print('[断联诊断] 设备逻辑异常 %s: %s\n%s' % (
+                type(_e).__name__, _e, traceback.format_exc()))
+            time.sleep(0.05)
+        time.sleep(0.001)
+
+if __name__ == '__main__':
+    # 健壮性：某些环境（无头/Wine/非 UTF-8 终端）下 stdout 编码为 cp1252/ascii，
+    # 中文日志 print 会抛 UnicodeEncodeError 导致程序崩溃。统一改为 UTF-8 并容错。
+    try:
+        if hasattr(sys.stdout, 'reconfigure'):
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        if hasattr(sys.stderr, 'reconfigure'):
+            sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+    # V1.48：必须在任何抓屏/窗口创建之前声明 DPI 感知，
+    # 否则 ParsecVDisplay 虚拟屏分辨率会被 DPI 虚拟化、抓屏坐标偏移。
+    _dpi_mode = _set_dpi_awareness()
+    print('[DPI诊断] DPI感知模式=%s' % _dpi_mode)
+    _log_dpi_info()
+    _main()

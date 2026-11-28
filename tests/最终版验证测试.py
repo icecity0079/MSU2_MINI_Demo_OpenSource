@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.47_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.48_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -897,6 +897,83 @@ except Exception as e:
     print(f'  F26 合成异常: {e!r}')
 report('F26 纯歌词黑底合成(alpha+亮度双路径)', f26_static and f26_behavior,
        f'静态={f26_static} 行为={f26_behavior}')
+
+# ---------- F27 歌词模式置前/白闪根治（V1.48） ----------
+f27_static = (
+    'def wgc_get_frame_bgra(max_age=1.0):' in src and
+    'def wgc_get_frame(max_age=1.0):' in src and
+    'max_age=30.0' in src and                      # 歌词静止放宽过期
+    '全白背景保护' in src and                       # 亮背景帧判黑
+    'if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):' in src and
+    'return self._black_frame()' in src and
+    'def _black_frame(' in src and
+    'if not is_lyrics:' in src and                 # 歌词窗不置前
+    '歌词窗不置前' in src
+)
+f27_behavior = False
+try:
+    # 行为1：全白背景帧 → 全黑（根治切换应用白闪）
+    white = np.full((80, 160, 3), 255, dtype=np.uint8)
+    out_white = mod.compose_lyrics_black(white)
+    ok_white_guard = (out_white is not None and int(out_white.max()) == 0)
+    # 行为2：黑底白字歌词帧 → 白字保留（全白保护不误伤真实歌词）
+    lyrics = np.zeros((80, 160, 3), dtype=np.uint8)
+    lyrics[30:50, 40:120] = [255, 255, 255]
+    out_lyrics = mod.compose_lyrics_black(lyrics)
+    ok_lyrics_keep = (out_lyrics is not None and int(out_lyrics.max()) >= 250)
+    # 行为3：_black_frame 尺寸/值正确
+    bf = mod.DisplayCapture._black_frame()
+    ok_black_frame = (bf.shape == (80, 160, 3) and int(bf.max()) == 0)
+    # 行为4：max_age 参数可传（歌词帧过期放宽）
+    ok_max_age = (mod.wgc_get_frame_bgra(max_age=30.0) is None and
+                  mod.wgc_get_frame(max_age=30.0) is None)
+    # 行为5：歌词窗不可见 → 返回黑帧，且不置前、不调 PrintWindow
+    import sys as _sys, types as _types
+    _saved_ct = _sys.modules.get('ctypes')
+    fake_ct27 = _types.ModuleType('ctypes')
+    class _U32_27:
+        def IsWindow(self, h): return True
+        def IsWindowVisible(self, h): return False   # 歌词窗已隐藏
+        def IsIconic(self, h): return False
+    fake_ct27.windll = _types.SimpleNamespace(user32=_U32_27())
+    _sys.modules['ctypes'] = fake_ct27
+    _saved_platform27 = _sys.platform
+    _sys.platform = 'win32'
+    _saved = {k: getattr(mod, k) for k in
+              ('wgc_ensure', 'wgc_get_frame_bgra', 'wgc_get_frame',
+               'bring_window_to_front')}
+    calls27 = {'front': 0, 'pw': 0}
+    mod.wgc_ensure = lambda h: 'failed'
+    mod.wgc_get_frame_bgra = lambda max_age=1.0: None
+    mod.wgc_get_frame = lambda max_age=1.0: None
+    mod.bring_window_to_front = lambda h: calls27.__setitem__(
+        'front', calls27['front'] + 1)
+    try:
+        class _Self27:
+            pass
+        s27 = _Self27()
+        s27._grab_printwindow = lambda h: calls27.__setitem__(
+            'pw', calls27['pw'] + 1)
+        s27._black_frame = mod.DisplayCapture._black_frame
+        frm27 = mod.DisplayCapture.grab_window(s27, 999, True, True)
+        ok_hidden_black = (frm27 is not None and frm27.shape == (80, 160, 3)
+                           and int(frm27.max()) == 0 and
+                           calls27['front'] == 0 and calls27['pw'] == 0)
+    finally:
+        for k, v in _saved.items():
+            setattr(mod, k, v)
+        _sys.platform = _saved_platform27
+        if _saved_ct is not None:
+            _sys.modules['ctypes'] = _saved_ct
+        else:
+            _sys.modules.pop('ctypes', None)
+    f27_behavior = (ok_white_guard and ok_lyrics_keep and ok_black_frame and
+                    ok_max_age and ok_hidden_black)
+except Exception as e:
+    print(f'  F27 行为异常: {e!r}')
+report('F27 歌词模式置前/白闪根治(隐藏黑帧+全白保护+过期放宽)',
+       f27_static and f27_behavior,
+       f'静态={f27_static} 行为={f27_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
