@@ -2708,3 +2708,51 @@ def _x0(total, visible):
 `MSU2_MINI_DemoV1.51_最终版.exe` / `.py`。
 
 > 真机验证要点：歌词应从 LCD 左侧开始显示；如需居中/右对齐，改 `LYRICS_X_ALIGN` 常量。
+
+---
+
+## 第六十七章：V1.52 —— 按高度缩放严格只用于歌词，其他按长宽比例
+
+### 67.1 问题
+
+用户反馈："只有透明的歌词需要按高度进行等比例展示，其他所有默认桌面还是按照窗体长宽比例进行缩放。"
+
+### 67.2 根因
+
+V1.51 采集循环缩放判断：
+
+```python
+if src['kind'] == 'window' and (
+        get_lyrics_black() or _is_layered_hwnd(src['hwnd'])):   # ← 元凶
+    small = resize_lyrics_by_height(...)   # 按高度
+else:
+    small = resize_crop(...)               # 按长宽比例
+```
+
+`_is_layered_hwnd(src['hwnd'])` 兜底条件（V1.49 为防止有标题歌词窗被误标引入）会命中**任何带 WS_EX_LAYERED 的窗体**。许多普通应用窗体（Electron、新版 DWM 窗口、自绘 UI 等）也带此标志，于是被错误地按高度等比放大 + 左裁切——不再是"按窗体长宽比例"的桌面默认效果。
+
+### 67.3 改造
+
+- 新增纯函数 `pick_resize_mode(src_kind, lyrics_on)`，缩放策略严格二选一：
+  - `src_kind=='window' 且 lyrics_on` → `'height'`（按高度，仅歌词）；
+  - 其余（显示器、普通窗体、桌面，即便带 WS_EX_LAYERED）→ `'aspect'`（按长宽比例）。
+  - **只认两个明确信号，绝不读窗口样式**——杜绝普通分层窗体被误伤。
+- 采集循环改用 `pick_resize_mode(src['kind'], get_lyrics_black())` 判断。
+- 抓屏路径 `grab_window` 内的 `_is_layered_hwnd` 兜底保留不动——那个是 V1.49 防白闪/抢焦点的抓屏策略，与缩放无关；本次只精准改缩放。
+
+为何可安全去掉 `_is_layered_hwnd` 兜底：枚举阶段分层/工具/无标题窗已标 `lyrics=True` 并落「透明/工具窗体」组，选中时 `_on_source_select` 据此自动开启 `get_lyrics_black()`。eslyric 这类透明歌词窗必为分层窗，已被枚举标记覆盖，无需缩放阶段再兜底。
+
+### 67.4 验证
+
+- 语法通过；回归 **31 PASS / 0 FAIL**（新增 F31：静态确认兜底已移除 + 4 场景行为）。
+- F31 四场景：`(window,歌词开)→height`、`(window,歌词关)→aspect`、`(monitor,关)→aspect`、`(monitor,歌词开关残留开)→aspect`（异常态也不误按高度）。
+- Wine/PyInstaller 打包成功，`MSU2_MINI_DemoV1.52_最终版.exe`（31MB，含 `windows_capture.pyd`，sha256 `a01e7a91…b26bb`）。
+
+### 67.5 局限
+
+若某歌词窗既无分层标志、又被枚举成普通有标题窗体（`lyrics=False`），则不会开启歌词模式，会按长宽比例缩放——属极少数自绘歌词窗，需真机确认。常规 eslyric 透明歌词窗均为分层窗，已被正确覆盖。
+
+### 67.6 交付
+`MSU2_MINI_DemoV1.52_最终版.exe` / `.py`。
+
+> 真机验证要点：歌词窗仍按高度等比大字显示；切回桌面/普通窗体投屏应恢复满屏按长宽比例缩放，不再只显示左侧一条。

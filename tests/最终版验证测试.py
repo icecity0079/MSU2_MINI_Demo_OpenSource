@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.51_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.52_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1154,6 +1154,40 @@ except Exception as e:
 report('F30 V1.51：歌词左对齐(默认left/可切center/right)',
        f30_static and f30_behavior,
        f'静态={f30_static} 行为={f30_behavior}')
+
+# ---------- F31 V1.52: 缩放策略严格只认歌词开关 ----------
+f31_static = (
+    'def pick_resize_mode(src_kind, lyrics_on):' in src and
+    "pick_resize_mode(src['kind'], get_lyrics_black()) == 'height'" in src and
+    # 缩放判断里不能再有 _is_layered_hwnd 兜底
+    "get_lyrics_black() or _is_layered_hwnd(src['hwnd'])" not in src
+)
+
+f31_behavior = False
+try:
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('msu252', FINAL)
+    _m252 = _ilu.module_from_spec(_spec)
+    _saved_argv = sys.argv
+    sys.argv = [str(FINAL)]
+    _spec.loader.exec_module(_m252)
+    sys.argv = _saved_argv
+
+    pick = _m252.pick_resize_mode
+    # 场景1：歌词窗（window + 歌词开）→ 按高度
+    s1 = pick('window', True) == 'height'
+    # 场景2：普通窗体（window + 歌词关）→ 按长宽比例
+    s2 = pick('window', False) == 'aspect'
+    # 场景3：显示器投屏（monitor）→ 按长宽比例
+    s3 = pick('monitor', False) == 'aspect'
+    # 场景4：显示器 + 歌词开关残留为 True（异常态）→ 仍按长宽比例
+    s4 = pick('monitor', True) == 'aspect'
+    f31_behavior = s1 and s2 and s3 and s4
+except Exception as e:
+    print(f'  F31 行为异常: {e!r}')
+report('F31 V1.52：仅歌词按高度/其他按长宽比例(四种场景)',
+       f31_static and f31_behavior,
+       f'静态={f31_static} 行为={f31_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
