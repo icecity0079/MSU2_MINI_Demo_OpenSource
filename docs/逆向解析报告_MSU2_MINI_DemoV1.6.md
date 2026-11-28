@@ -2412,3 +2412,58 @@ V1.44 的抗遮挡对 GPU 合成窗口（Chrome、微信、视频、游戏）会
 `MSU2_MINI_DemoV1.46_最终版.exe` / `.py`。
 
 > 下一步真机验证要点：切到 PC投屏 → 选窗体后，日志应出现 `窗体投屏已自动开启抗遮挡(WGC)` 与 `WGC 抗遮挡已启动: hwnd=xxx`。若出现的是 `WGC 启动失败`，把后面的错误内容发回，据此判断是 Win10 版本过低还是库加载问题。若两条 WGC 日志都没有，说明用的不是 V1.46。
+
+---
+
+## 第六十二章：V1.47 —— 隐藏/透明窗体枚举（eslyric 歌词窗）+ 纯歌词黑底
+
+### 62.1 问题
+
+用户反馈：投屏来源下拉只能看到普通「应用窗体」，**枚举不到隐藏窗体**，典型是 foobar2000 的 eslyric 透明歌词窗（歌词悬浮窗）。
+
+### 62.2 根因（逐行核对 V1.46 `enumerate_windows()` 411–470 行）
+
+eslyric 歌词窗是**分层工具窗**：扩展样式 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，`IsWindowVisible` 为真但**无标题**、**高度偏小**（歌词条常 30–70px）。旧版两道过滤把它挡掉：
+
+| 过滤规则 | 位置 | 影响 |
+|---|---|---|
+| `GetWindowTextLengthW(hwnd) <= 0` 直接跳过 | 435–437 行 | 无标题窗被丢弃 |
+| 宽<120 或 高<80 判为小窗 | 450–451 行 | 歌词条被误判为提示条 |
+
+旧版没有任何识别 `WS_EX_LAYERED`/`WS_EX_TOOLWINDOW` 的分支。
+
+### 62.3 改造
+
+**（1）隐藏窗体枚举**——`enumerate_windows(include_hidden=True)`：
+
+- 新增 `GWL_EXSTYLE` 读取（`GetWindowLongPtrW`/`GetWindowLongW` 按指针宽度选），识别 `WS_EX_LAYERED(0x80000)`、`WS_EX_TOOLWINDOW(0x80)`。
+- 无标题窗用**进程名·类名**兜底生成可读标签（如 `foobar2000.exe·eslyric_wnd #xxxx`），加 `【透明窗】`/`【工具窗】`/`【无标题】` 前缀 + hwnd 低 16 位区分。
+- 隐藏窗尺寸下限放宽到 40×20，普通窗仍 120×80；系统壳类名黑名单（Progman/WorkerW/Shell_TrayWnd 等）。
+- `enumerate_capture_sources()` 把隐藏窗单独分组「── 透明/工具窗体 ──」，source dict 带 `lyrics: True` 标记；`include_hidden=False` 保留旧契约供回归。
+
+**（2）纯歌词黑底**——用户选择「纯歌词黑底」方案：
+
+- WGC 回调同时缓存 BGRA 原帧（含 alpha）到 `_WGC_STATE['bgra']`，新增 `wgc_get_frame_bgra()`。
+- 新增 `compose_lyrics_black(frame)`：
+  - BGRA 且 alpha 有效（存在半透明/全透明像素）→ `out = bgr * (a/255)`，透明处归零成黑底，歌词文字原色保留（eslyric 标准路径）。
+  - alpha 全 255 或 RGB 三通道 → 亮度阈值（`gray > 48` 保留原色，暗像素归零），兜底已压平的不透明帧。
+- `grab_window(hwnd, anti_occlusion, lyrics_black)` 新增第三参数；采集循环传 `get_lyrics_black()`。
+- UI 第 4 行紧凑重排三个控件，新增「歌词黑底」复选框；**选中透明/工具窗体自动勾选**歌词黑底 + 抗遮挡，选中普通窗体自动关闭歌词黑底，切回显示器释放 WGC 并关闭歌词黑底。
+
+### 62.4 验证
+
+- 语法通过；回归 **26 PASS / 0 FAIL**（新增 F25 隐藏窗体枚举 mock 实测、F26 纯歌词黑底双路径合成实测）。
+- Wine/PyInstaller 打包成功，`MSU2_MINI_DemoV1.47_最终版.exe`（31MB，exe 内确认含 `windows_capture.pyd`）。
+- F25 mock：无标题分层工具窗（40×60）被纳入且带【透明窗】前缀与进程名；有标题过小普通窗仍被过滤。
+- F26 mock：BGRA 不透明像素保持、半透明按 alpha 压暗、全透明归零；RGB 亮像素保留、暗像素归零。
+
+### 62.5 局限
+
+- 沙箱无 Windows + foobar2000，抓不到 eslyric 歌词窗的真实类名/样式/尺寸；按通用分层工具窗特征设计，需真机日志确认。
+- WGC 对分层窗的 alpha 是否保留取决于 Windows 版本；Win10 早期版本可能返回已压平的不透明帧，此时走亮度阈值，深色背景可能残留弱噪点。
+- 若真机歌词窗被矩形抓屏兜底（WGC/PrintWindow 均失败），`lyrics_black` 会对合成后的屏幕图做亮度提取，效果取决于背后画面亮度。
+
+### 62.6 交付
+`MSU2_MINI_DemoV1.47_最终版.exe` / `.py`。
+
+> 真机验证要点：PC投屏 → 投屏来源下拉应出现「── 透明/工具窗体 ──」分组及 `【透明窗】foobar2000.exe·…` 项；选中后日志应出现 `透明歌词窗已自动开启纯歌词黑底：透明处归黑底` 与 `窗体投屏已自动开启抗遮挡(WGC)`。若下拉仍无该窗，把日志里「投屏来源枚举失败」或窗口总数发回，据此调整类名黑名单/尺寸下限。

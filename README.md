@@ -1,11 +1,11 @@
 # MSU2_MINI_Demo 逆向重建与功能扩展
 
-> 从 V1.6 原始 exe 出发，经字节码级逆向、等价重建，到 46 个版本的持续功能演进——完整保留源码、构建链路、验证体系与开发文档。
+> 从 V1.6 原始 exe 出发，经字节码级逆向、等价重建，到 47 个版本的持续功能演进——完整保留源码、构建链路、验证体系与开发文档。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://www.microsoft.com/)
-[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.46-orange.svg)](CHANGELOG.md)
+[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.47-orange.svg)](CHANGELOG.md)
 
 ---
 
@@ -13,13 +13,13 @@
 
 本项目是 **MSU2 系列可编程 USB 屏幕**上位机程序 `MSU2_MINI_DemoV1.6.exe` 的**逆向分析与功能重建成果**。
 
-起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **46 个版本**（V1.6 → V1.46）。
+起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **47 个版本**（V1.6 → V1.47）。
 
 项目不是"照搬源码"，而是**功能等价重建 + 自主功能扩展**：
 
 - 协议层：等价还原串口帧格式、设备发现、MSN 元数据读取、Flash 烧写流程。
 - 应用层：从零设计 PC 投屏、PC 状态监控、底图设计器、电子时钟、窗体投屏与抗遮挡。
-- 工程层：自动版本构建、24 项回归验证、Wine/PyInstaller 交叉打包。
+- 工程层：自动版本构建、26 项回归验证、Wine/PyInstaller 交叉打包。
 
 > ⚠️ **合规声明**：本仓库仅用于**学习、研究与个人合法设备使用**。原始 exe 与官方开发指南仅作**逆向对照存档**和**技术参考**，版权归原权利方所有。请勿用于破解授权、商业克隆或任何侵犯第三方知识产权的用途。使用者需确保对分析目标拥有合法权限。
 
@@ -51,6 +51,8 @@
 | 能力 | 说明 |
 |---|---|
 | 统一投屏源 | 显示器 + 应用窗体合并下拉，纯 `ctypes` 枚举窗口并智能过滤 |
+| 隐藏/透明窗体 | V1.47 支持 `WS_EX_LAYERED`/工具窗（如 eslyric 歌词窗），无标题用进程名·类名兜底，单独分组 |
+| 纯歌词黑底 | V1.47 透明歌词窗按 alpha 合成到黑底，去掉背后画面；选中自动开启 |
 | 三级降级链 | WGC（系统级捕获）→ PrintWindow → 置前矩形抓屏 |
 | 抗遮挡 | 选中窗体自动开启抗遮挡，被完全遮盖仍可继续显示 |
 | 失败缓存 | 全黑检测 + 失败 hwnd 黑名单，避免反复重试失效窗口 |
@@ -96,9 +98,10 @@
 | 稳定性攻坚 | V1.11~V1.24 | 设备识别/断联/方向/ADC/DPI/烧写完整性等真机问题 |
 | 数据可视化 | V1.25~V1.33 | 带宽改造、底图设计器、指标真实采样与峰值保持 |
 | 电子时钟 | V1.34~V1.42 | 字体下拉、raqm 修复、三段字库、冒号遮盖修复 |
-| 投屏扩展 | V1.43~V1.46 | 窗体投屏、PrintWindow、WGC、自动开启抗遮挡 |
+| 投屏扩展 | V1.43~V1.47 | 窗体投屏、PrintWindow、WGC、自动开启抗遮挡 |
+| 隐藏窗体 | V1.47 | 透明/工具窗枚举、eslyric 歌词窗、纯歌词黑底 |
 
-**46 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.46 的 21 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
+**47 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.47 的 22 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
 
 ---
 
@@ -106,7 +109,7 @@
 
 ### 4.1 直接运行（Windows）
 
-1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.46_最终版.exe`。
+1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.47_最终版.exe`。
 2. 双击运行，确保已安装 USB 屏幕驱动并插上设备。
 3. 选择显示状态（PC 投屏 / PC 状态 / 电子时钟等），点击"连接设备"。
 
@@ -115,7 +118,7 @@
 ```bash
 # Windows，Python 3.11+
 pip install pyserial pillow numpy mss dxcam psutil pyautogui
-python MSU2_MINI_DemoV1.46_最终版.py
+python MSU2_MINI_DemoV1.47_最终版.py
 ```
 
 ### 4.3 回归验证
@@ -125,7 +128,7 @@ cd tests
 python 最终版验证测试.py
 ```
 
-当前共 **24 项测试（F1~F24）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡与 WGC 状态机。
+当前共 **26 项测试（F1~F26）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡与 WGC 状态机。
 
 ### 4.4 自动构建新版本
 
@@ -150,15 +153,15 @@ MSU2_MINI_Demo_OpenSource/
 │   ├── 逆向解析报告_MSU2_MINI_DemoV1.6.md   # 61 章开发文档（核心）
 │   ├── 使用及开发指南-MSU2系列可编程USB屏幕.pdf  # 官方开发指南
 │   ├── MSU2_原始字节码.bin        # 逆向字节码基准
-│   └── 版本记录.txt               # V1.8~V1.46 构建记录
+│   └── 版本记录.txt               # V1.8~V1.47 构建记录
 ├── original/
 │   └── MSU2_MINI_DemoV1.6(1).exe  # 最早原始程序
 ├── src/
-│   └── MSU2_MINI_DemoV1.26~V1.46_最终版.py  # 21 份可读源码
+│   └── MSU2_MINI_DemoV1.26~V1.47_最终版.py  # 22 份可读源码
 ├── releases/
-│   └── MSU2_MINI_DemoV1.26~V1.46_最终版.exe # 21 份 exe
+│   └── MSU2_MINI_DemoV1.26~V1.47_最终版.exe # 22 份 exe
 ├── tests/
-│   └── 最终版验证测试.py          # F1~F24 回归验证
+│   └── 最终版验证测试.py          # F1~F26 回归验证
 ├── tools/
 │   └── build_auto_version.py      # 自动版本构建
 └── assets/
@@ -198,7 +201,7 @@ MSU2_MINI_Demo_OpenSource/
 
 ## 七、验证体系
 
-`tests/最终版验证测试.py` 的 24 项测试：
+`tests/最终版验证测试.py` 的 26 项测试：
 
 | 编号 | 覆盖内容 |
 |---|---|
@@ -213,8 +216,10 @@ MSU2_MINI_Demo_OpenSource/
 | F22 | PrintWindow 抓图、全黑回退、失败黑名单 |
 | F23 | WGC 状态机 mock 验证 |
 | F24 | 选窗体自动开启抗遮挡 |
+| F25 | 隐藏/工具/分层窗体枚举（eslyric 歌词窗）mock 实测 |
+| F26 | 纯歌词黑底合成（alpha + 亮度双路径）实测 |
 
-> ⚠️ WGC 真机行为需 Windows 10 1903+ / Windows 11 实测；沙箱环境（Wine）无法验证 GPU 捕获，仅做 mock 状态机验证。
+> ⚠️ WGC 真机行为需 Windows 10 1903+ / Windows 11 实测；沙箱环境（Wine）无法验证 GPU 捕获与分层窗 alpha，仅做 mock 状态机与合成逻辑验证。
 
 ---
 
@@ -227,4 +232,4 @@ MSU2_MINI_Demo_OpenSource/
 
 ---
 
-> **最后更新**：V1.46 · 2026-11-29
+> **最后更新**：V1.47 · 2026-11-29

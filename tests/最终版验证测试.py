@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.46_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.47_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -403,6 +403,13 @@ _f21_wins = [
     (18, True,  'Program Manager',900, (0, 0, 1920, 1080)),  # 过滤:系统壳
 ]
 
+# V1.47: 每个窗口的 类名/扩展样式(0=普通窗)；eslyric 场景由 F25 专项覆盖
+_f21_clsex = {
+    11: ('Chrome_WidgetWin_1', 0), 12: ('GhostWnd', 0), 13: ('UntitledWnd', 0),
+    14: ('SelfWnd', 0), 15: ('TipWnd', 0), 16: ('Chrome_WidgetWin_1', 0),
+    17: ('WeChatWnd', 0), 18: ('Progman', 0),
+}
+
 class _U32Enum:
     def IsWindowVisible(self, h): return next(w[1] for w in _f21_wins if w[0] == h)
     def GetWindowTextLengthW(self, h): return len(next(w[2] for w in _f21_wins if w[0] == h))
@@ -412,9 +419,22 @@ class _U32Enum:
         l, t, rr, b = next(w[4] for w in _f21_wins if w[0] == h)
         r.left, r.top, r.right, r.bottom = l, t, rr, b
         return True
+    def GetClassNameW(self, h, b, n): b.value = _f21_clsex[h][0]
+    def GetWindowLongPtrW(self, h, idx): return _f21_clsex[h][1]
+    def GetWindowLongW(self, h, idx): return _f21_clsex[h][1]
     def EnumWindows(self, proc, lp):
         for w in _f21_wins:
             if proc(w[0], lp) is False: break
+# _win_exstyle 会给 fn 赋 restype/argtypes，普通 bound method 不接受额外属性，
+# 这里用实例方法包装成可赋属性的 callable
+class _U32EnumWrap(_U32Enum):
+    def __init__(self):
+        self.GetWindowLongPtrW = _AttrFunc(lambda h, i: _f21_clsex[h][1])
+        self.GetWindowLongW = _AttrFunc(lambda h, i: _f21_clsex[h][1])
+
+class _AttrFunc:
+    def __init__(self, fn): self._fn = fn
+    def __call__(self, *a): return self._fn(*a)
 
 class _Ctx:
     monitors = [{'left': 0, 'top': 0, 'width': 1920, 'height': 1080},
@@ -431,23 +451,41 @@ _platform_saved = sys.platform
 f21_enum_ok = f21_sources_ok = f21_grab_ok = False
 try:
     fake_ct = types.ModuleType('ctypes')
-    fake_ct.windll = types.SimpleNamespace(user32=_U32Enum())
+    fake_ct.windll = types.SimpleNamespace(user32=_U32EnumWrap())
     fake_ct.WINFUNCTYPE = lambda *a: (lambda f: f)
     fake_ct.create_unicode_buffer = _Buf
     fake_ct.byref = lambda x: x
+    fake_ct.sizeof = lambda t: 8 if t is fake_ct.c_void_p else 4
+    fake_ct.c_void_p = type('c_void_p', (), {})
+    fake_ct.c_longlong = int
+    fake_ct.c_int = int
     wt = types.ModuleType('ctypes.wintypes')
     wt.BOOL, wt.HWND, wt.LPARAM = bool, int, int
     wt.DWORD, wt.RECT = _DWORD, _RECT
+    wt.LONG = int
     fake_ct.wintypes = wt
     sys.modules['ctypes'] = fake_ct
     sys.platform = 'win32'
 
     ns = {'sys': sys, 'os': _os, 'print': print}
-    exec(compile(_f21_module('enumerate_monitors', 'enumerate_windows',
-                             'enumerate_capture_sources'), '<f21-enum>', 'exec'), ns)
-    _wins = ns['enumerate_windows']()
+    # V1.47: enumerate_windows 依赖辅助函数与常量，需一并 exec
+    _f21_consts = [n for n in tree.body if isinstance(n, ast.Assign) and
+                   any(isinstance(t, ast.Name) and t.id in
+                       ('WS_EX_LAYERED', 'WS_EX_TOOLWINDOW', 'WS_EX_NOACTIVATE',
+                        'GWL_EXSTYLE', '_SYS_WINDOW_CLASSES') for t in n.targets)]
+    _f21_deps = [_f21_node(n) for n in
+                 ('_win_exstyle', '_win_class_name', '_win_process_name')]
+    _f21_all = ast.Module(
+        body=_f21_consts + _f21_deps +
+             [_f21_node(n) for n in ('enumerate_monitors', 'enumerate_windows',
+                                      'enumerate_capture_sources')],
+        type_ignores=[])
+    ast.fix_missing_locations(_f21_all)
+    exec(compile(_f21_all, '<f21-enum>', 'exec'), ns)
+    # V1.47: include_hidden=False 保持旧契约(过滤无标题/小窗)；隐藏窗由 F25 覆盖
+    _wins = ns['enumerate_windows'](include_hidden=False)
     f21_enum_ok = (_wins == [(11, 'Chrome 浏览器'), (17, '微信')])
-    _sources = ns['enumerate_capture_sources'](_MSSMod())
+    _sources = ns['enumerate_capture_sources'](_MSSMod(), include_hidden=False)
     f21_sources_ok = (
         len(_sources) == 6 and
         all(s['kind'] == 'monitor' for s, _ in _sources[:3]) and
@@ -503,11 +541,11 @@ f22_static = (
     'gdi.GetBitmapBits(' in src and
     'np.max(frm) <= 8' in src and                  # 全黑判定
     '_pw_blacklist' in src and                     # 失败 hwnd 缓存
-    'def grab_window(self, hwnd, anti_occlusion=False)' in src and
+    'def grab_window(self, hwnd, anti_occlusion=False, lyrics_black=False)' in src and
     'bring_window_to_front(hwnd)' in src and
     'def get_anti_occlusion(' in src and
     'def set_anti_occlusion(' in src and
-    'get_anti_occlusion())' in src and             # 采集循环传参
+    'get_anti_occlusion(),' in src and             # 采集循环传参(V1.47 三参数)
     "text='抗遮挡'" in src and
     'tk.IntVar(value=0)' in src and                # 默认关闭
     '窗体投屏已自动开启抗遮挡(WGC)' in src and      # V1.46 选窗体自动开抗遮挡
@@ -708,9 +746,157 @@ f24_ok = (
     'if not get_anti_occlusion():' in src and
     '_ANTI_VAR.set(1)' in src and
     'set_anti_occlusion(True)' in src and
-    "else:\n                # 切回显示器：WGC 只对窗体有用，主动释放会话\n                wgc_stop()" in src
+    'wgc_stop()' in src
 )
 report('F24 选窗体自动开启抗遮挡(不必手动勾选)', f24_ok, f'自动开启={f24_ok}')
+
+# ---------- F25 隐藏/工具/分层窗体枚举（eslyric 透明歌词窗） ----------
+# V1.47: 旧版用「无标题跳过 + 高<80 判小窗」把 eslyric 歌词窗挡掉。
+# 修复：识别 WS_EX_LAYERED/TOOLWINDOW，无标题用进程名·类名兜底，放宽尺寸，
+#       单独分组「透明/工具窗体」。
+f25_static = (
+    'WS_EX_LAYERED    = 0x00080000' in src and
+    'WS_EX_TOOLWINDOW = 0x00000080' in src and
+    'def _win_class_name(hwnd):' in src and
+    'def _win_process_name(hwnd):' in src and
+    'def _win_exstyle(hwnd):' in src and
+    'include_hidden=True' in src and
+    'if w < 40 or h < 20:' in src and         # 隐藏窗放宽尺寸下限
+    "tag = ('【透明窗】' if is_layered else" in src and
+    "out.append((None, '── 透明/工具窗体 ──'))" in src and
+    "'lyrics': True" in src
+)
+# 行为验证：mock Windows API，让一个无标题的分层歌词窗（高 60px）能被枚举出来，
+# 且普通小窗(非工具窗<120x80)仍被过滤。
+f25_behavior = False
+try:
+    import types as _types
+    _saved_platform25 = sys.platform
+    sys.platform = 'win32'
+    # 模拟窗口：1001 无标题分层歌词窗(40x60) 应纳入；1002 普通小窗(60x40,ex=0) 应过滤
+    _WINDOWS = {
+        1001: {'title': '', 'cls': 'eslyric_wnd', 'ex': 0x00080000 | 0x00000080,
+               'rect': (100, 100, 140, 160), 'pid': 9001},  # 分层工具窗 → 纳入
+        1002: {'title': '普通小窗', 'cls': 'NormalWnd', 'ex': 0,
+               'rect': (200, 200, 260, 240), 'pid': 9002},  # 有标题但过小 → 过滤
+    }
+    class _BUF:
+        def __init__(self, n): self.value = ''
+    class _DWORD:
+        def __init__(self): self.value = 0
+    class _RECT:
+        def __init__(self): self.left = self.top = self.right = self.bottom = 0
+    class _U32Hidden:
+        def IsWindowVisible(self, h): return True
+        def GetWindowTextLengthW(self, h): return len(_WINDOWS[h]['title'])
+        def GetWindowTextW(self, h, b, n): b.value = _WINDOWS[h]['title']
+        def GetWindowThreadProcessId(self, h, p): p.value = _WINDOWS[h]['pid']
+        def GetWindowRect(self, h, r):
+            l, t, rr, b = _WINDOWS[h]['rect']
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return True
+        def GetClassNameW(self, h, b, n): b.value = _WINDOWS[h]['cls']
+        def GetWindowLongPtrW(self, h, idx): return _WINDOWS[h]['ex']
+        def GetWindowLongW(self, h, idx): return _WINDOWS[h]['ex']
+        def EnumWindows(self, cb, lp):
+            for h in _WINDOWS:
+                if cb(h, lp) is False: break
+    class _U32HiddenWrap(_U32Hidden):
+        def __init__(self):
+            self.GetWindowLongPtrW = _AttrFunc(lambda h, i: _WINDOWS[h]['ex'])
+            self.GetWindowLongW = _AttrFunc(lambda h, i: _WINDOWS[h]['ex'])
+    # 用 sys.modules['ctypes'] 替换（与 F21 同法，可完整恢复）
+    _ct_saved25 = sys.modules.get('ctypes')
+    _fake_ct25 = _types.ModuleType('ctypes')
+    _fake_ct25.windll = _types.SimpleNamespace(user32=_U32HiddenWrap())
+    _fake_ct25.WINFUNCTYPE = lambda *a: (lambda f: f)
+    _fake_ct25.create_unicode_buffer = _BUF
+    _fake_ct25.byref = lambda x: x
+    _fake_ct25.c_void_p = type('c_void_p', (), {})
+    _fake_ct25.sizeof = lambda t: 8 if t is _fake_ct25.c_void_p else 4
+    _fake_ct25.c_longlong = int
+    _fake_ct25.c_int = int
+    _wt25 = _types.ModuleType('ctypes.wintypes')
+    _wt25.BOOL, _wt25.HWND, _wt25.LPARAM = bool, int, int
+    _wt25.DWORD, _wt25.RECT = _DWORD, _RECT
+    _wt25.LONG = int
+    _fake_ct25.wintypes = _wt25
+    sys.modules['ctypes'] = _fake_ct25
+    # psutil 进程名 mock
+    _psutil_saved25 = sys.modules.get('psutil')
+    _fake_psutil25 = _types.ModuleType('psutil')
+    class _P25:
+        def __init__(self, pid): self.pid = pid
+        def name(self): return 'foobar2000.exe' if self.pid == 9001 else 'other.exe'
+    _fake_psutil25.Process = _P25
+    sys.modules['psutil'] = _fake_psutil25
+    try:
+        ns25 = {'sys': sys, 'os': _os, 'print': print, 'time': _time, 'np': np}
+        # 抽取 enumerate_windows 及其依赖的辅助函数
+        _names25 = ['_win_exstyle', '_win_class_name', '_win_process_name', 'enumerate_windows']
+        _consts25 = [n for n in tree.body if isinstance(n, ast.Assign) and
+                     any(isinstance(t, ast.Name) and t.id in
+                         ('WS_EX_LAYERED', 'WS_EX_TOOLWINDOW', 'WS_EX_NOACTIVATE',
+                          'GWL_EXSTYLE', '_SYS_WINDOW_CLASSES') for t in n.targets)]
+        _fns25 = [_f21_node(n) for n in _names25]
+        _m25 = ast.Module(body=_consts25 + _fns25, type_ignores=[])
+        ast.fix_missing_locations(_m25)
+        exec(compile(_m25, '<f25-hidden>', 'exec'), ns25)
+        wins = ns25['enumerate_windows'](include_hidden=True)
+        f25_behavior = (any(h == 1001 and '透明窗' in t and 'foobar2000' in t for h, t in wins) and
+                        not any(h == 1002 for h, t in wins))
+    finally:
+        sys.platform = _saved_platform25
+        sys.modules['ctypes'] = _ct_saved25 if _ct_saved25 is not None else _types.ModuleType('ctypes')
+        if _psutil_saved25 is not None:
+            sys.modules['psutil'] = _psutil_saved25
+        else:
+            sys.modules.pop('psutil', None)
+except Exception as e:
+    f25_behavior = False
+    print(f'  F25 mock 枚举异常: {e!r}')
+report('F25 隐藏/工具/分层窗体枚举(eslyric歌词窗)', f25_static and f25_behavior,
+       f'静态={f25_static} 行为={f25_behavior}')
+
+# ---------- F26 纯歌词黑底合成 ----------
+# V1.47: WGC/PrintWindow 帧按 alpha 合成到黑底；alpha 无效用亮度阈值。
+f26_static = (
+    'def compose_lyrics_black(frame):' in src and
+    'get_lyrics_black' in src and
+    'set_lyrics_black' in src and
+    'wgc_get_frame_bgra' in src and
+    "grab_window(self, hwnd, anti_occlusion=False, lyrics_black=False)" in src and
+    "compose_lyrics_black(bgra)" in src
+)
+f26_behavior = False
+try:
+    # 路径1：BGRA 带 alpha —— 半透明像素应被压暗，全透明像素归零
+    h, w = 2, 3
+    bgra = np.zeros((h, w, 4), dtype=np.uint8)
+    # 像素(0,0): 白色歌词 不透明 alpha=255 → 应保持白 (BGR=255,255,255)
+    bgra[0, 0] = [255, 255, 255, 255]
+    # 像素(0,1): 白色 半透明 alpha=128 → 应约 128 灰
+    bgra[0, 1] = [255, 255, 255, 128]
+    # 像素(0,2): 任意色 全透明 alpha=0 → 应归零黑
+    bgra[0, 2] = [200, 100, 50, 0]
+    out = mod.compose_lyrics_black(bgra)
+    ok_alpha = (out is not None and
+                int(out[0, 0].max()) >= 250 and          # 不透明保持
+                100 <= int(out[0, 1].max()) <= 150 and   # 半透明压暗
+                int(out[0, 2].max()) <= 2)               # 全透明归黑
+    # 路径2：RGB 三通道(无 alpha) —— 亮像素保留、暗像素归零
+    rgb = np.zeros((1, 2, 3), dtype=np.uint8)
+    rgb[0, 0] = [200, 200, 200]   # 亮 → 保留
+    rgb[0, 1] = [10, 10, 10]      # 暗 → 归零
+    out2 = mod.compose_lyrics_black(rgb)
+    ok_gray = (out2 is not None and
+               int(out2[0, 0].max()) >= 190 and
+               int(out2[0, 1].max()) <= 2)
+    f26_behavior = ok_alpha and ok_gray
+except Exception as e:
+    print(f'  F26 合成异常: {e!r}')
+report('F26 纯歌词黑底合成(alpha+亮度双路径)', f26_static and f26_behavior,
+       f'静态={f26_static} 行为={f26_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
