@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.50_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.51_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1061,13 +1061,15 @@ try:
     # 行为1：歌词按高度缩放——800×40 宽横条，字应撑满 80px 高
     wide = np.zeros((40, 800, 3), dtype=np.uint8)
     wide[:, 380:420, :] = 255          # 中间一条白色"歌词"
-    rh = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=1.0)
+    rh = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=1.0,
+                                       align='center')   # F29 保留居中以看到中间白条
     # 高度方向：白色歌词条应放大到接近 80px（40→80，2倍），不再是 letterbox 的 8px
     white_rows = int(np.sum(np.any(rh > 128, axis=2).any(axis=1)))
     ok_height = rh.shape == (80, 160, 3) and white_rows >= 70
 
     # 行为2：height_fill 生效——0.5 时白色条只占约 40px 高
-    rh_half = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=0.5)
+    rh_half = _m250.resize_lyrics_by_height(wide, 160, 80, height_fill=0.5,
+                                            align='center')
     white_rows_half = int(np.sum(np.any(rh_half > 128, axis=2).any(axis=1)))
     ok_fill = 30 <= white_rows_half <= 50
 
@@ -1100,6 +1102,58 @@ except Exception as e:
 report('F29 V1.50：WGC静止不误判+歌词按高度缩放',
        f29_static and f29_behavior,
        f'静态={f29_static} 行为={f29_behavior}')
+
+# ---------- F30 V1.51: 歌词左对齐（不再居中） ----------
+f30_static = (
+    'def resize_lyrics_by_height(' in src and
+    "align='left'" in src and                    # 默认左对齐
+    'LYRICS_X_ALIGN = ' in src and
+    "align=LYRICS_X_ALIGN" in src and            # 采集循环传入
+    "if align == 'right':" in src and
+    "if align == 'center':" in src
+)
+
+f30_behavior = False
+try:
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location('msu251', FINAL)
+    _m251 = _ilu.module_from_spec(_spec)
+    _saved_argv = sys.argv
+    sys.argv = [str(FINAL)]
+    _spec.loader.exec_module(_m251)
+    sys.argv = _saved_argv
+
+    # 800×40 宽横条，左端一段白、右端一段白、中间黑：用左右标记验证裁切位置
+    src_img = np.zeros((40, 800, 3), dtype=np.uint8)
+    src_img[:, 0:20, :] = 255        # 最左白条
+    src_img[:, 780:800, :] = 255     # 最右白条
+
+    # 行为1：left 取最左段 → 左侧有白、右侧无白
+    left = _m251.resize_lyrics_by_height(src_img, 160, 80, height_fill=1.0,
+                                         align='left')
+    left_white_l = int(np.sum(left[:, 0:40, :] > 128))
+    left_white_r = int(np.sum(left[:, 120:160, :] > 128))
+    ok_left = left_white_l > 0 and left_white_r == 0
+
+    # 行为2：center 取中间段（黑）→ 两侧都无白（验证 align 确实可切换）
+    center = _m251.resize_lyrics_by_height(src_img, 160, 80, height_fill=1.0,
+                                           align='center')
+    center_white = int(np.sum(center > 128))
+    ok_center = center_white == 0
+
+    # 行为3：right 取最右段 → 右侧有白、左侧无白
+    right = _m251.resize_lyrics_by_height(src_img, 160, 80, height_fill=1.0,
+                                          align='right')
+    right_white_l = int(np.sum(right[:, 0:40, :] > 128))
+    right_white_r = int(np.sum(right[:, 120:160, :] > 128))
+    ok_right = right_white_r > 0 and right_white_l == 0
+
+    f30_behavior = ok_left and ok_center and ok_right
+except Exception as e:
+    print(f'  F30 行为异常: {e!r}')
+report('F30 V1.51：歌词左对齐(默认left/可切center/right)',
+       f30_static and f30_behavior,
+       f'静态={f30_static} 行为={f30_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

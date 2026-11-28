@@ -2664,3 +2664,47 @@ if cur == hwnd and ctrl is not None:
 `MSU2_MINI_DemoV1.50_最终版.exe` / `.py`。
 
 > 真机验证要点：① 歌词窗静止后再拖到屏幕边缘，WGC 会话应保持（日志不再出现反复 `WGC 启动`），屏幕外/被遮挡部分继续显示；② 歌词字应撑满 LCD 高度、不再是被压扁的小字；③ 若字过大贴边，把 `LYRICS_HEIGHT_FILL` 改为 0.85。若仍异常，把 `WGC 抗遮挡已启动/失败` 与拖边缘前后的日志发回。
+
+---
+
+## 第六十六章：V1.51 —— 歌词水平对齐改为左对齐（不再居中）
+
+### 66.1 问题
+
+用户 V1.50 真机反馈：歌词"显示居中了，要从左侧开始，不要居中"。
+
+### 66.2 根因
+
+V1.50 `resize_lyrics_by_height()` 在按高度放大后宽度超出 LCD 时，用
+`x0 = (nw - target_w) // 2` **居中裁切**中间段；不超宽时也居中贴黑底。用户想要歌词从屏幕左侧开始。
+
+### 66.3 改造
+
+`resize_lyrics_by_height()` 新增 `align` 参数（默认 `'left'`）：
+
+```python
+def _x0(total, visible):
+    if align == 'right':  return total - visible
+    if align == 'center': return (total - visible) // 2
+    return 0                       # left(默认)：从左侧开始
+```
+
+- 超宽时按 align 裁切（left 取最左段 / center 取中间 / right 取最右）；
+- 不超宽时按 align 贴到黑底画布（left 贴左 / center 居中 / right 贴右）。
+- 新增全局常量 `LYRICS_X_ALIGN = 'left'`，采集循环显式传入，改这一处即可全局切换对齐方式。
+- F29 两处缩放调用显式传 `align='center'` 保留其"验证高度缩放"的原意（用中间白条），新增 F30 专测三种对齐。
+
+### 66.4 验证
+
+- 语法通过；回归 **30 PASS / 0 FAIL**（新增 F30：静态扫描 + 3 行为子项）。
+- F30 行为：800×40 横条左右两端各放白标记，`left` 取最左段（左白右黑）、`center` 取中间段（两侧皆黑）、`right` 取最右段（左黑右白），三种对齐均验证通过。
+- Wine/PyInstaller 打包成功，`MSU2_MINI_DemoV1.51_最终版.exe`（31MB，含 `windows_capture.pyd`，sha256 `bc19455d…4e123`）。
+
+### 66.5 局限
+
+左对齐后，超宽歌词只显示最左侧一段（歌词开头）；若歌词文字实际居中排版，开头可能是空白，需按实际歌词窗内容确认。若想改回居中或右对齐，把源码 `LYRICS_X_ALIGN` 改为 `'center'`/`'right'` 即可，无需改逻辑。
+
+### 66.6 交付
+`MSU2_MINI_DemoV1.51_最终版.exe` / `.py`。
+
+> 真机验证要点：歌词应从 LCD 左侧开始显示；如需居中/右对齐，改 `LYRICS_X_ALIGN` 常量。
