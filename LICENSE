@@ -1,0 +1,38 @@
+MIT License
+
+Copyright (c) 2026 MSU2_MINI_Demo 逆向重建项目贡献者
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+重要说明 / IMPORTANT NOTICE
+
+本 MIT 许可仅适用于本项目新编写的重建源码、文档、脚本与设计器文件。
+
+以下第三方资产不受本许可覆盖，版权归各自原权利方所有，仅作逆向学习
+与技术对照存档使用：
+
+  - original/MSU2_MINI_DemoV1.6(1).exe      原始闭源程序
+  - docs/使用及开发指南-MSU2系列可编程USB屏幕.pdf  官方开发指南
+  - docs/MSU2_原始字节码.bin                 从原始 exe 提取的字节码基准
+  - releases/*.exe                           基于原始程序重建后打包的二进制
+
+使用者须自行确认对分析目标拥有合法权限，不得用于破解授权、商业克隆或
+任何侵犯第三方知识产权的用途。

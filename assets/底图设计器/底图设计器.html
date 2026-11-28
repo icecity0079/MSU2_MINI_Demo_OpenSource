@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MSU2 · PC状态底图设计器 (160×80 单色)</title>
+<style>
+  :root{
+    --bg:#1e1e2e; --panel:#2a2a3e; --panel2:#33334d; --line:#45456a;
+    --txt:#e8e8f0; --sub:#a9a9c4; --accent:#7aa2f7; --accent2:#9ece6a;
+    --warn:#e0af68; --danger:#f7768e; --digit:#f7768e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font-family:"Microsoft YaHei","Segoe UI",sans-serif;font-size:14px;line-height:1.5}
+  header{padding:14px 20px;background:var(--panel);border-bottom:1px solid var(--line)}
+  header h1{margin:0;font-size:18px;color:var(--accent)}
+  header p{margin:4px 0 0;color:var(--sub);font-size:12px}
+  .wrap{display:flex;gap:18px;padding:18px;flex-wrap:wrap}
+  .col{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}
+  .left{flex:0 0 auto}
+  .right{flex:1 1 400px;min-width:360px;max-height:calc(100vh - 40px);overflow-y:auto}
+  h2{font-size:14px;color:var(--accent2);margin:0 0 10px;border-bottom:1px solid var(--line);padding-bottom:6px}
+  canvas{display:block;background:#000;image-rendering:pixelated;border:1px solid var(--line);border-radius:4px;cursor:crosshair}
+  .hint{color:var(--warn);font-size:12px;margin:8px 0 0}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--sub)}
+  .legend i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:4px;border:1px solid var(--line)}
+  .row{display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap}
+  .row label{min-width:52px;color:var(--sub)}
+  input[type=text],textarea{flex:1;min-width:80px;background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:5px 8px;border-radius:4px;font-family:inherit;font-size:13px}
+  textarea{resize:vertical;min-height:44px;line-height:1.3}
+  input[type=number]{width:66px;background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:5px;border-radius:4px}
+  input[type=range]{flex:1;accent-color:var(--accent)}
+  select{background:var(--panel2);border:1px solid var(--line);color:var(--txt);padding:5px;border-radius:4px;font-family:inherit}
+  button{background:var(--accent);color:#0b0b16;border:none;border-radius:5px;padding:7px 14px;font-weight:bold;cursor:pointer;font-family:inherit}
+  button:hover{filter:brightness(1.12)}
+  button.ghost{background:var(--panel2);color:var(--txt);border:1px solid var(--line)}
+  button.warn{background:var(--danger);color:#fff}
+  .card{border:1px solid var(--line);border-radius:6px;padding:9px;margin:8px 0;background:var(--panel2)}
+  .card.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+  .card .t{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;cursor:pointer}
+  .card .t b{color:var(--accent)}
+  .card .t .pos{color:var(--sub);font-size:12px}
+  .badge{font-size:11px;padding:1px 6px;border-radius:10px;background:var(--line);color:var(--sub);margin-left:6px}
+  .card.sel .badge{background:var(--accent);color:#0b0b16}
+  .btnrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .note{background:#2a2a1e;border-left:3px solid var(--warn);padding:8px 10px;font-size:12px;color:#e8d9a9;border-radius:4px;margin:10px 0}
+  code{background:var(--panel2);padding:1px 5px;border-radius:3px;color:var(--accent2)}
+  .mini{font-size:11px;color:var(--sub)}
+</style>
+</head>
+<body>
+<header>
+  <h1>MSU2 · PC状态底图设计器</h1>
+  <p>标签支持回车换行 · 边框/分隔线可在画布上拖动 · 每条线可设线宽/线型/颜色 · 线型可选「字符线」用指定字符平铺（已修复小字号导出丢失问题，建议字号≥8）· 导出 bin 后用「烧自定义底图」写入 4038 页</p>
+</header>
+<div class="wrap">
+  <div class="col left">
+    <h2>实时预览 (放大 5×)</h2>
+    <canvas id="cv" width="800" height="400"></canvas>
+    <div class="hint">● 拖动标签/分隔线/边框的边改变位置；点选对象后右侧高亮；蓝色高亮=当前选中；红色虚线=数字区(勿占用)</div>
+    <div class="legend">
+      <span><i style="background:#000"></i>前景(笔画)</span>
+      <span><i style="background:#fff"></i>背景</span>
+      <span><i style="background:transparent;border-color:var(--digit)"></i>数字区(不可占用)</span>
+      <span><i style="background:transparent;border-color:var(--accent)"></i>当前选中</span>
+    </div>
+    <div class="btnrow">
+      <button id="expBin">导出 .bin</button>
+      <button id="checkChar" class="ghost">字符线自检</button>
+      <button id="expPng" class="ghost">导出预览 PNG</button>
+      <button id="impBin" class="ghost">导入已有底图 bin</button>
+      <input type="file" id="fileIn" accept=".bin" style="display:none">
+    </div>
+  </div>
+
+  <div class="col right">
+    <h2>标签布局（支持回车换行）</h2>
+    <div id="tags"></div>
+
+    <h2 style="margin-top:16px">线段：边框 / 分隔线</h2>
+    <div class="mini">点击画布上的线或下方面板可选中；拖动线可改位置；边框拖动其四条边。</div>
+    <div id="lines"></div>
+
+    <h2 style="margin-top:16px">显示选项</h2>
+    <div class="row"><label><input type="checkbox" id="showDigit" checked> 数字区参考框</label></div>
+    <div class="row"><label><input type="checkbox" id="showGrid"> 8px 网格</label></div>
+    <div class="row"><label><input type="checkbox" id="showPreviewNum"> 数字占位预览</label></div>
+    <div class="btnrow">
+      <button class="ghost" id="reset">恢复默认布局</button>
+      <button class="ghost" id="mkDisk">生成「磁盘」回滚版</button>
+    </div>
+
+    <div class="note">
+      <b>数字区坐标（来自原版）：</b><br>
+      CPU <code>x24-80 y0-33</code> · RAM <code>x104-160 y0-33</code><br>
+      带宽 <code>x24-80 y47-80</code> · BAT <code>x104-160 y47-80</code><br>
+      <b>编码：</b>MSB 优先、每行 20 字节、共 1600B、黑=bit1。
+    </div>
+  </div>
+</div>
+
+<script>
+const W=160, H=80, S=5;
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+
+// ---------- 数据模型 ----------
+// 默认底图已自带竖排文字/横线，标签默认留空，避免叠加；在右侧标签区填入文字即可叠加编辑
+const DEFAULT_TAGS=[
+  {text:'内\n核', x:10, y:20, size:16},
+  {text:'内\n存', x:118, y:20, size:16},
+  {text:'带\n宽', x:10, y:60, size:16},
+  {text:'电\n池', x:118, y:60, size:16},
+];
+// kind: rect(边框) / h(横分隔线) / v(竖分隔线)
+// color: fg(黑/前景) / bg(白/背景)
+// dash:'char' 时用 char 字段的字符沿线段平铺；char 可为多字符循环；charSize 字号像素高
+const DEFAULT_LINES=[
+  {id:'border', name:'外边框',   kind:'rect', on:true, l:0, t:0, r:159, b:79, w:1, dash:'solid', color:'fg', char:'=',  charSize:8},
+  {id:'hline',  name:'横分隔线', kind:'h',    on:true, pos:40, w:1, dash:'solid', color:'fg', char:'─', charSize:8},
+  {id:'vline',  name:'竖分隔线', kind:'v',    on:true, pos:92, w:1, dash:'solid', color:'fg', char:'│', charSize:8},
+];
+const clone=o=>JSON.parse(JSON.stringify(o));
+let tags=clone(DEFAULT_TAGS);
+let lines=clone(DEFAULT_LINES);
+// 空白底图：默认不加载任何图片，可点「导入已有底图 bin」叠加
+function loadBgBytes(b){
+  if(!b || b.length < W*H/8) return false;
+  importedPixels=new Uint8Array(W*H);
+  for(let y=0;y<H;y++)for(let bx=0;bx<W/8;bx++)for(let k=0;k<8;k++){
+    importedPixels[y*W+bx*8+k]=(b[y*(W/8)+bx]>>(7-k))&1;
+  }
+  return true;
+}
+let importedPixels=null;
+let sel={kind:null, idx:-1, edge:null};   // kind: 'tag' | 'line'
+let drag=null;
+
+// 数字区（原版 show_PC_state 坐标）
+const ZONES=[
+  {n:'CPU', x:24,y:0,w:56,h:33},
+  {n:'RAM',x:104,y:0,w:56,h:33},
+  {n:'带宽',x:24,y:47,w:56,h:33},
+  {n:'BAT',x:104,y:47,w:56,h:33},
+];
+
+// ---------- 绘制原语 ----------
+function dashOf(dash,w){
+  const k=Math.max(0.5,w);
+  if(dash==='dashed') return [4*k,2*k];
+  if(dash==='dotted') return [k,2*k];
+  if(dash==='dashdot')return [4*k,2*k,k,2*k];
+  return [];
+}
+// 字符线：用 L.char 的字符沿线段循环平铺（可多字符循环，如 "=-"）
+// 关键修复：必须用 bold + 细描边。普通 6px 字符抗锯齿后亮度 130~165 > 二值化阈值 128，
+// 导出 bin 时整条线会 0 黑点（预览放大看着有、烧到设备上却没有）。
+function drawLineChars(c,L){
+  const cs = (L.char && Array.from(L.char).length) ? Array.from(L.char) : ['='];
+  const size = clamp(L.charSize||8,4,20);
+  c.font = 'bold '+size+'px "Microsoft YaHei",monospace';
+  c.fillStyle = L.color==='bg' ? '#fff' : '#000';
+  c.strokeStyle = c.fillStyle;
+  c.lineWidth = 0.6;                  // 细描边：保证小字号也产生纯黑像素
+  c.textBaseline='middle'; c.textAlign='center';
+  const widths = cs.map(ch=>Math.max(0.8,c.measureText(ch).width));
+  const put=(ch,x,y)=>{ c.fillText(ch,x,y); c.strokeText(ch,x,y); };
+  // 横向平铺：按每字符实际宽度递进，居中于 y
+  const hseg=(y,x0,x1)=>{
+    let x=x0,k=0,guard=0;
+    while(x<=x1 && guard++<10000){
+      const w=widths[k%widths.length];
+      const cx=x+w/2;
+      if(cx<=x1+0.01) put(cs[k%cs.length],cx,y);
+      x+=w; k++;
+    }
+  };
+  // 纵向平铺：字符横排、逐行向下堆叠，步进=字号*1.05
+  const vseg=(x,y0,y1)=>{
+    const step=size*1.05; let y=y0,k=0,guard=0;
+    while(y<=y1 && guard++<10000){
+      put(cs[k%cs.length],x,y+step/2);
+      y+=step; k++;
+    }
+  };
+  if(L.kind==='h') hseg(L.pos,0,W-1);
+  else if(L.kind==='v') vseg(L.pos,0,H-1);
+  else if(L.kind==='rect'){
+    hseg(L.t,L.l,L.r); hseg(L.b,L.l,L.r);
+    vseg(L.l,L.t,L.b); vseg(L.r,L.t,L.b);
+  }
+}
+function tagMetrics(c,t){
+  c.font='bold '+t.size+'px "Microsoft YaHei",sans-serif';
+  const ls=t.text.split('\n');
+  let w=0; ls.forEach(l=>w=Math.max(w,c.measureText(l).width));
+  const lh=t.size*1.08;
+  return {ls,w,h:ls.length*lh,lh};
+}
+function drawTags(c){
+  c.fillStyle='#000'; c.textBaseline='middle'; c.textAlign='left';
+  tags.forEach(t=>{
+    c.font='bold '+t.size+'px "Microsoft YaHei",sans-serif';
+    const m=tagMetrics(c,t);
+    const startY=t.y-m.h/2+m.lh/2;
+    m.ls.forEach((ln,i)=>c.fillText(ln,t.x,startY+i*m.lh));
+  });
+}
+// 像素化线段绘制：用 fillRect 画纯黑/纯白像素，保证导出 bin 二值化不丢失。
+// （stroke 1px 在 160×80 离屏 canvas 上产生 127 灰边界像素，真机取模会判白丢失；
+//   字符线因 strokeText 产生纯黑像素才可见，实线必须同样处理。）
+function solidSegments(dash, w){
+  // 返回 [画,空,画,空...] 的像素周期；null=全画(实线)
+  if(dash==='solid') return null;
+  const k=Math.max(1,Math.round(w));
+  if(dash==='dashed')  return [4*k,2*k];
+  if(dash==='dotted')  return [k,2*k];
+  if(dash==='dashdot') return [4*k,2*k,k,2*k];
+  return null;
+}
+function drawLinePixels(c,x0,y0,x1,y1,color,pattern,thick){
+  c.fillStyle = color==='bg' ? '#fff' : '#000';
+  // 水平线段（y0===y1）：逐像素按 pattern 填充
+  if(y0===y1){
+    const y=Math.round(y0-(thick-1)/2);
+    if(!pattern){ c.fillRect(Math.round(x0),y,Math.round(x1-x0+1),thick); return; }
+    let x=Math.round(x0),k=0,on=true,seg=pattern[0];
+    while(x<=x1){
+      const run=Math.min(seg,Math.floor(x1)-x+1);
+      if(on) c.fillRect(x,y,run,thick);
+      x+=run; k=(k+1)%pattern.length; on=!on; seg=pattern[k];
+    }
+  }else{
+    // 垂直线段（x0===x1）
+    const x=Math.round(x0-(thick-1)/2);
+    if(!pattern){ c.fillRect(x,Math.round(y0),thick,Math.round(y1-y0+1)); return; }
+    let y=Math.round(y0),k=0,on=true,seg=pattern[0];
+    while(y<=y1){
+      const run=Math.min(seg,Math.floor(y1)-y+1);
+      if(on) c.fillRect(x,y,thick,run);
+      y+=run; k=(k+1)%pattern.length; on=!on; seg=pattern[k];
+    }
+  }
+}
+function drawLines(c){
+  lines.forEach(L=>{
+    if(!L.on) return;
+    if(L.dash==='char'){ drawLineChars(c,L); return; }
+    const pat=solidSegments(L.dash,L.w);
+    const thick=Math.max(1,Math.round(L.w));
+    if(L.kind==='rect'){
+      drawLinePixels(c,L.l,L.t,L.r,L.t,L.color,pat,thick);
+      drawLinePixels(c,L.l,L.b,L.r,L.b,L.color,pat,thick);
+      drawLinePixels(c,L.l,L.t,L.l,L.b,L.color,pat,thick);
+      drawLinePixels(c,L.r,L.t,L.r,L.b,L.color,pat,thick);
+    }else if(L.kind==='h'){
+      drawLinePixels(c,0,L.pos,W-1,L.pos,L.color,pat,thick);
+    }else if(L.kind==='v'){
+      drawLinePixels(c,L.pos,0,L.pos,H-1,L.color,pat,thick);
+    }
+  });
+}
+function drawSelection(c){
+  if(sel.kind===null) return;
+  c.strokeStyle='#7aa2f7'; c.lineWidth=0.8; c.setLineDash([2,1]);
+  if(sel.kind==='tag'){
+    const t=tags[sel.idx], m=tagMetrics(c,t);
+    c.strokeRect(t.x-1, t.y-m.h/2-1, m.w+2, m.h+2);
+  }else{
+    const L=lines[sel.idx];
+    if(!L.on){} else if(L.kind==='rect'){
+      c.strokeRect(L.l-1.5,L.t-1.5,(L.r-L.l)+3,(L.b-L.t)+3);
+    }else if(L.kind==='h'){
+      c.beginPath();c.moveTo(0,L.pos-1.5);c.lineTo(W-1,L.pos-1.5);c.stroke();
+      c.beginPath();c.moveTo(0,L.pos+1.5);c.lineTo(W-1,L.pos+1.5);c.stroke();
+    }else if(L.kind==='v'){
+      c.beginPath();c.moveTo(L.pos-1.5,0);c.lineTo(L.pos-1.5,H-1);c.stroke();
+      c.beginPath();c.moveTo(L.pos+1.5,0);c.lineTo(L.pos+1.5,H-1);c.stroke();
+    }
+  }
+  c.setLineDash([]);
+}
+
+// ---------- 主渲染 ----------
+function render(){
+  ctx.save();
+  ctx.scale(S,S);
+  ctx.fillStyle='#fff'; ctx.fillRect(0,0,W,H);
+  if(importedPixels){
+    ctx.fillStyle='#000';
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(importedPixels[y*W+x]) ctx.fillRect(x,y,1,1);
+  }
+  drawLines(ctx);
+  drawTags(ctx);
+  // 参考层
+  if(document.getElementById('showDigit').checked){
+    ctx.strokeStyle='#f7768e'; ctx.lineWidth=0.7; ctx.setLineDash([2,1]); ctx.fillStyle='rgba(247,118,142,0.10)';
+    ZONES.forEach(z=>{ctx.fillRect(z.x,z.y,z.w,z.h);ctx.strokeRect(z.x,z.y,z.w,z.h);});
+    ctx.setLineDash([]);
+    ctx.fillStyle='#f7768e'; ctx.font='6px sans-serif'; ctx.textAlign='left';
+    ZONES.forEach(z=>ctx.fillText(z.n,z.x+1,z.y+6));
+  }
+  if(document.getElementById('showPreviewNum').checked){
+    ctx.fillStyle='rgba(122,162,247,0.55)'; ctx.font='bold 22px monospace'; ctx.textAlign='left';
+    ctx.fillText('85',27,26); ctx.fillText('72',107,26);
+    ctx.fillText('25',27,70); ctx.fillText('100',107,70);
+  }
+  if(document.getElementById('showGrid').checked){
+    ctx.strokeStyle='rgba(120,120,180,0.25)'; ctx.lineWidth=0.3;
+    for(let x=0;x<=W;x+=8){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+    for(let y=0;y<=H;y+=8){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  }
+  drawSelection(ctx);
+  ctx.restore();
+}
+
+// ---------- 面板构建 ----------
+function buildTagUI(){
+  const box=document.getElementById('tags'); box.innerHTML='';
+  tags.forEach((t,i)=>{
+    const d=document.createElement('div'); d.className='card'+(sel.kind==='tag'&&sel.idx===i?' sel':'');
+    d.dataset.kind='tag'; d.dataset.idx=i;
+    d.innerHTML=`<div class="t"><span><b>${['左上','右上','左下','右下'][i]}</b><span class="badge">标签</span></span><span class="pos">x=${t.x} y=${t.y}</span></div>
+      <textarea data-i="${i}" class="tt" placeholder="可多行，回车换行">${t.text}</textarea>
+      <div class="row"><label>字号</label><input type="range" min="7" max="18" value="${t.size}" data-i="${i}" class="ts"><span class="tsv">${t.size}</span></div>`;
+    box.appendChild(d);
+  });
+  box.querySelectorAll('.tt').forEach(el=>el.oninput=()=>{tags[+el.dataset.i].text=el.value;render();});
+  box.querySelectorAll('.ts').forEach(el=>el.oninput=()=>{
+    tags[+el.dataset.i].size=+el.value;
+    el.parentElement.querySelector('.tsv').textContent=el.value;render();
+  });
+  box.querySelectorAll('.card .t').forEach(h=>h.onclick=()=>{sel={kind:'tag',idx:+h.parentElement.dataset.idx,edge:null};syncSel();render();});
+}
+function buildLineUI(){
+  const box=document.getElementById('lines'); box.innerHTML='';
+  lines.forEach((L,i)=>{
+    const d=document.createElement('div'); d.className='card'+(sel.kind==='line'&&sel.idx===i?' sel':'');
+    d.dataset.kind='line'; d.dataset.idx=i;
+    let posRow='';
+    if(L.kind==='rect'){
+      posRow=`<div class="row"><label>边距</label>左<input type="number" data-i="${i}" class="pl" value="${L.l}" min="0" max="159" title="左">
+        上<input type="number" data-i="${i}" class="pt" value="${L.t}" min="0" max="79">
+        右<input type="number" data-i="${i}" class="pr" value="${L.r}" min="0" max="159">
+        下<input type="number" data-i="${i}" class="pb" value="${L.b}" min="0" max="79"></div>`;
+    }else{
+      const axis=L.kind==='h'?'Y':'X', max=L.kind==='h'?79:159;
+      posRow=`<div class="row"><label>${axis}位置</label><input type="number" data-i="${i}" class="pp" value="${L.pos}" min="0" max="${max}">
+        <span class="mini">或在画布上拖动该线</span></div>`;
+    }
+    d.innerHTML=`<div class="t"><span><b>${L.name}</b><span class="badge">线</span></span>
+        <label class="mini" onclick="event.stopPropagation()"><input type="checkbox" data-i="${i}" class="lon" ${L.on?'checked':''}> 启用</label></div>
+      ${posRow}
+      <div class="row"><label>线宽</label><select data-i="${i}" class="lw">
+        ${[0.5,1,1.5,2,3].map(v=>`<option value="${v}" ${v==L.w?'selected':''}>${v}px</option>`).join('')}</select>
+        <label>线型</label><select data-i="${i}" class="ld">
+        <option value="solid" ${L.dash==='solid'?'selected':''}>实线</option>
+        <option value="dashed" ${L.dash==='dashed'?'selected':''}>虚线</option>
+        <option value="dotted" ${L.dash==='dotted'?'selected':''}>点线</option>
+        <option value="dashdot" ${L.dash==='dashdot'?'selected':''}>点划线</option>
+        <option value="char" ${L.dash==='char'?'selected':''}>字符线</option></select>
+        <label>颜色</label><select data-i="${i}" class="lc">
+        <option value="fg" ${L.color==='fg'?'selected':''}>前景黑</option>
+        <option value="bg" ${L.color==='bg'?'selected':''}>背景白</option></select></div>
+      <div class="row charrow" data-i="${i}" style="display:${L.dash==='char'?'flex':'none'}">
+        <label>字符</label><input type="text" data-i="${i}" class="ch" value="${L.char||'='}" maxlength="8" title="填一个或多个字符，沿线段循环平铺，如：= 或 =- 或 ▬">
+        <label>字号</label><input type="number" data-i="${i}" class="chs" value="${L.charSize||8}" min="4" max="20" title="字符像素高度，建议≥8；小于4可能导出后不可见"></div>`;
+    box.appendChild(d);
+  });
+  const q=s=>box.querySelectorAll(s);
+  q('.lon').forEach(el=>el.onchange=()=>{lines[+el.dataset.i].on=el.checked;render();});
+  q('.pp').forEach(el=>el.oninput=()=>{lines[+el.dataset.i].pos=+el.value;render();});
+  ['pl','pt','pr','pb'].forEach(cls=>q('.'+cls).forEach(el=>el.oninput=()=>{
+    const L=lines[+el.dataset.i], v=+el.value;
+    if(cls==='pl')L.l=v; if(cls==='pt')L.t=v; if(cls==='pr')L.r=v; if(cls==='pb')L.b=v;
+    render();
+  }));
+  q('.lw').forEach(el=>el.onchange=()=>{lines[+el.dataset.i].w=+el.value;render();});
+  q('.ld').forEach(el=>el.onchange=()=>{
+    const i=+el.dataset.i; lines[i].dash=el.value;
+    // 切换线型时显隐字符行
+    const card=el.closest('.card'); const cr=card&&card.querySelector('.charrow');
+    if(cr) cr.style.display=el.value==='char'?'flex':'none';
+    render();
+  });
+  q('.lc').forEach(el=>el.onchange=()=>{lines[+el.dataset.i].color=el.value;render();});
+  q('.ch').forEach(el=>el.oninput=()=>{lines[+el.dataset.i].char=el.value||'=';render();});
+  q('.chs').forEach(el=>el.oninput=()=>{lines[+el.dataset.i].charSize=+el.value||8;render();});
+  q('.card .t').forEach(h=>h.onclick=()=>{sel={kind:'line',idx:+h.parentElement.dataset.idx,edge:null};syncSel();render();});
+}
+function syncSel(){
+  document.querySelectorAll('#tags .card').forEach((d,i)=>d.classList.toggle('sel',sel.kind==='tag'&&sel.idx===i));
+  document.querySelectorAll('#lines .card').forEach((d,i)=>d.classList.toggle('sel',sel.kind==='line'&&sel.idx===i));
+}
+function syncPos(){
+  document.querySelectorAll('#tags .card').forEach((d,i)=>d.querySelector('.pos').textContent=`x=${tags[i].x} y=${tags[i].y}`);
+  // 线段位置数字同步（拖动后）
+  document.querySelectorAll('#lines .card').forEach((d,i)=>{
+    const L=lines[i];
+    if(L.kind==='rect'){
+      const inp=[d.querySelector('.pl'),d.querySelector('.pt'),d.querySelector('.pr'),d.querySelector('.pb')];
+      [L.l,L.t,L.r,L.b].forEach((v,k)=>{if(inp[k]&&document.activeElement!==inp[k])inp[k].value=v;});
+    }else{
+      const inp=d.querySelector('.pp'); if(inp&&document.activeElement!==inp)inp.value=L.pos;
+    }
+  });
+}
+function refresh(){render();syncPos();}
+function buildAll(){buildTagUI();buildLineUI();syncSel();}
+
+// ---------- 命中与拖动 ----------
+function evPos(e){const r=cv.getBoundingClientRect();return{x:(e.clientX-r.left)/S,y:(e.clientY-r.top)/S};}
+function hitTest(p){
+  const TOL=2.5;
+  // 标签（从后往前）
+  for(let i=tags.length-1;i>=0;i--){
+    const t=tags[i], m=tagMetrics(ctx,t);
+    if(p.x>=t.x-2&&p.x<=t.x+m.w+2&&p.y>=t.y-m.h/2-3&&p.y<=t.y+m.h/2+3)
+      return {kind:'tag',idx:i,edge:null};
+  }
+  // 分隔线
+  lines.forEach((L,idx)=>{
+    if(!L.on) return;
+    if(L.kind==='h' && Math.abs(p.y-L.pos)<=TOL) return {kind:'line',idx,edge:null};
+    if(L.kind==='v' && Math.abs(p.x-L.pos)<=TOL) return {kind:'line',idx,edge:null};
+    if(L.kind==='rect'){
+      if(Math.abs(p.x-L.l)<=TOL && p.y>=L.t-2&&p.y<=L.b+2) return {kind:'line',idx,edge:'l'};
+      if(Math.abs(p.x-L.r)<=TOL && p.y>=L.t-2&&p.y<=L.b+2) return {kind:'line',idx,edge:'r'};
+      if(Math.abs(p.y-L.t)<=TOL && p.x>=L.l-2&&p.x<=L.r+2) return {kind:'line',idx,edge:'t'};
+      if(Math.abs(p.y-L.b)<=TOL && p.x>=L.l-2&&p.x<=L.r+2) return {kind:'line',idx,edge:'b'};
+    }
+  });
+  return null;
+}
+cv.onmousedown=e=>{
+  const p=evPos(e), h=hitTest(p);
+  sel=h||{kind:null,idx:-1,edge:null};
+  syncSel();
+  if(h){
+    drag={...h, ox:p.x, oy:p.y};
+    if(h.kind==='tag') drag.sx=tags[h.idx].x, drag.sy=tags[h.idx].y;
+    else drag.s=clone(lines[h.idx]);
+  }
+  render();
+};
+window.onmousemove=e=>{
+  if(!drag){ const h=hitTest(evPos(e)); cv.style.cursor=h?'move':'crosshair'; return; }
+  const p=evPos(e);
+  if(drag.kind==='tag'){
+    tags[drag.idx].x=clamp(Math.round(drag.sx+p.x-drag.ox),0,W-4);
+    tags[drag.idx].y=clamp(Math.round(drag.sy+p.y-drag.oy),4,H-4);
+  }else{
+    const L=lines[drag.idx], s=drag.s;
+    if(L.kind==='h') L.pos=clamp(Math.round(p.y),0,H-1);
+    else if(L.kind==='v') L.pos=clamp(Math.round(p.x),0,W-1);
+    else if(L.kind==='rect'){
+      if(drag.edge==='l') L.l=clamp(Math.round(p.x),0,L.r-1);
+      if(drag.edge==='r') L.r=clamp(Math.round(p.x),L.l+1,W-1);
+      if(drag.edge==='t') L.t=clamp(Math.round(p.y),0,L.b-1);
+      if(drag.edge==='b') L.b=clamp(Math.round(p.y),L.t+1,H-1);
+    }
+  }
+  refresh();
+};
+window.onmouseup=()=>drag=null;
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+
+// ---------- 编码 / 导出 ----------
+function drawToOffscreen(){
+  const off=document.createElement('canvas'); off.width=W; off.height=H;
+  const c=off.getContext('2d');
+  c.fillStyle='#fff'; c.fillRect(0,0,W,H);
+  // 先画导入/默认底图像素（否则导出会丢失底图，只剩标签/线段）
+  if(importedPixels){
+    c.fillStyle='#000';
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++) if(importedPixels[y*W+x]) c.fillRect(x,y,1,1);
+  }
+  drawLines(c);
+  drawTags(c);
+  return c.getImageData(0,0,W,H).data;
+}
+function toBin(){
+  const d=drawToOffscreen();
+  const out=new Uint8Array(W*H/8);
+  for(let y=0;y<H;y++)for(let bx=0;bx<W/8;bx++){
+    let b=0;
+    for(let k=0;k<8;k++){
+      const x=bx*8+k, i=(y*W+x)*4;
+      const lum=(d[i]+d[i+1]+d[i+2])/3;
+      if(lum<128) b|=(1<<(7-k));
+    }
+    out[y*(W/8)+bx]=b;
+  }
+  return out;
+}
+function dl(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+
+// 字符线自检：单独渲染每条字符线，检查二值化后是否真有黑点（避免"预览有、设备无"）
+function checkCharLines(){
+  const out=[];
+  lines.forEach((L,i)=>{
+    if(!L.on || L.dash!=='char') return;
+    const off=document.createElement('canvas'); off.width=W; off.height=H;
+    const c=off.getContext('2d'); c.fillStyle='#fff'; c.fillRect(0,0,W,H);
+    drawLineChars(c,L);
+    const d=c.getImageData(0,0,W,H).data;
+    let dark=0,minL=255;
+    for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+      const idx=(y*W+x)*4, l=(d[idx]+d[idx+1]+d[idx+2])/3;
+      if(l<128) dark++;
+      if(l<minL) minL=l;
+    }
+    out.push(`${L.name}（「${L.char||'='}」${L.charSize||8}px）：${dark} 个有效黑点，最小亮度 ${minL} —— ${dark>=20?'✓ 可正常显示':'✗ 会丢失！请把字号调到 8 以上'}`);
+  });
+  alert(out.length ? '字符线自检结果：\n\n'+out.join('\n') : '当前没有启用的字符线。\n请先把某条线的「线型」设为「字符线」。');
+}
+document.getElementById('checkChar').onclick=checkCharLines;
+
+document.getElementById('expBin').onclick=()=>{
+  const b=toBin(); dl(new Blob([b],{type:'application/octet-stream'}),'自定义底图.bin');
+  alert('已导出 自定义底图.bin（'+b.length+' 字节 / '+Math.ceil(b.length/256)+' 页）。\n\n把它放到程序同目录，点「烧自定义底图」选择它即可写入 4038 页。');
+};
+document.getElementById('expPng').onclick=()=>{
+  const off=document.createElement('canvas');off.width=W*4;off.height=H*4;
+  const c=off.getContext('2d');c.imageSmoothingEnabled=false;
+  c.drawImage(cv,0,0,off.width,off.height);
+  off.toBlob(bl=>dl(bl,'底图预览.png'));
+};
+
+// ---------- 导入 bin ----------
+document.getElementById('impBin').onclick=()=>document.getElementById('fileIn').click();
+document.getElementById('fileIn').onchange=e=>{
+  const f=e.target.files[0]; if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{
+    const b=new Uint8Array(r.result);
+    if(b.length<W*H/8){alert('bin 太小：'+b.length+' 字节，期望 '+(W*H/8));return;}
+    loadBgBytes(b);
+    render();
+    alert('已导入 '+b.length+' 字节，作为黑色底层显示。\n可在其上调整标签/线段后再导出。');
+  };
+  r.readAsArrayBuffer(f);
+};
+
+// ---------- 选项 / 按钮 ----------
+['showDigit','showGrid','showPreviewNum'].forEach(id=>document.getElementById(id).oninput=render);
+document.getElementById('reset').onclick=()=>{
+  tags=clone(DEFAULT_TAGS); lines=clone(DEFAULT_LINES);
+  importedPixels=null;   // 恢复空白底图
+  sel={kind:null,idx:-1,edge:null};
+  buildAll(); render();
+};
+document.getElementById('mkDisk').onclick=()=>{
+  tags[2].text='磁盘'; buildAll(); render();
+  alert('左下标签已改为「磁盘」，点「导出 .bin」即可得到回滚版。');
+};
+
+buildAll(); render();
+</script>
+</body>
+</html>

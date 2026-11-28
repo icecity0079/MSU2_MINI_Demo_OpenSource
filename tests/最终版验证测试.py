@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+MSU2 最终版验证套件
+============================================================
+黄金基准: 直接执行从 exe 解包出的原始 code object (Screen_Date_Process)，
+          验证最终合并版改动后协议输出仍逐字节等价。
+
+覆盖: F1 模块可加载 / F2-F4 协议等价 / F5-F6 状态机与线程目标修复 /
+      F7-F10 UI 布局坐标 / F11 全局名闭环 / F12 选屏线程安全 /
+      F13 状态机字节码证据 / F14 采集链路复用
+运行: python3 最终版验证测试.py
+"""
+import ast
+import builtins
+import dis
+import importlib.util
+import marshal
+import random
+import re
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+
+BASE = Path(__file__).resolve().parent
+FINAL = BASE / 'MSU2_MINI_DemoV1.46_最终版.py'
+RAW = BASE / 'MSU2_原始字节码.bin'
+
+PASS, FAIL = [], []
+def report(name, ok, detail=''):
+    (PASS if ok else FAIL).append(name)
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f"  — {detail}" if detail else ''))
+
+src = FINAL.read_text(encoding='utf-8')
+tree = ast.parse(src)
+
+# 沙箱无 DISPLAY，pyautogui 导入会抛 DisplayConnectionError；
+# 仅在无头验证环境注入轻量替身（不调用 screenshot，不影响被测逻辑）
+try:
+    import pyautogui  # noqa: F401
+except Exception:
+    class _Size:
+        width, height = 1920, 1080
+    _fake = types.ModuleType('pyautogui')
+    _fake.size = lambda: _Size()
+    _fake.screenshot = lambda: None
+    sys.modules['pyautogui'] = _fake
+
+# ---------- F1 模块可加载 ----------
+try:
+    spec = importlib.util.spec_from_file_location('msu2_final', str(FINAL))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    report('F1 最终版模块可加载(不触发 GUI)', True)
+except Exception as e:
+    report('F1 最终版模块可加载(不触发 GUI)', False, repr(e))
+    print('\n无法继续，依赖缺失或语法错误'); sys.exit(1)
+
+# ---------- 原始 code object ----------
+top = marshal.loads(RAW.read_bytes())
+def find_code(name):
+    for c in top.co_consts:
+        if isinstance(c, types.CodeType) and c.co_name == name:
+            return c
+    return None
+ORIG_PROC = find_code('Screen_Date_Process')
+ORIG_SM = find_code('MSN_Device_1_State_machine')
+assert ORIG_PROC is not None and ORIG_SM is not None
+
+def make_orig_fn(W, H):
+    g = {'__builtins__': __builtins__, 'size_USE_X1': W, 'size_USE_Y1': H}
+    return types.FunctionType(ORIG_PROC, g)
+
+def make_frame(W, H, diff, seed=0):
+    rnd = random.Random(seed); data = []
+    for base in range(0, W * H, 128):
+        bg = 0xF800
+        for i in range(base, min(base + 128, W * H)):
+            data.append(bg if rnd.random() > diff else rnd.randrange(65536))
+    return data
+
+# ---------- F2 压缩算法逐字节等价 ----------
+ok, detail = True, ''
+W, H = 160, 80
+mod.size_USE_X1, mod.size_USE_Y1 = W, H
+for diff in (0.0, 0.05, 0.25, 1.0):
+    frame = make_frame(W, H, diff, seed=int(diff * 100))
+    o = make_orig_fn(W, H)(frame)
+    n = mod.Screen_Date_Process(frame)
+    if bytes(o) != bytes(n):
+        ok, detail = False, f'diff={diff}'
+        break
+report('F2 Screen_Date_Process 逐字节等价(原始字节码基准)', ok, detail)
+
+# ---------- F3 RGB565 向量化逐字节等价 ----------
+rng = np.random.default_rng(0)
+rgb = rng.integers(0, 256, (80, 160, 3), dtype=np.uint8)
+fast = mod.to_rgb565_fast(rgb)
+ref = []
+for y in range(80):
+    for x in range(160):
+        r, g, b = int(rgb[y, x, 0]), int(rgb[y, x, 1]), int(rgb[y, x, 2])
+        ref.append(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3))
+report('F3 RGB565 向量化逐字节等价', fast == ref,
+       f'{len(fast)} 像素')
+
+# ---------- F4 端到端 采集->RGB565->压缩 等价 ----------
+o = make_orig_fn(W, H)(ref)
+n = mod.Screen_Date_Process(fast)
+report('F4 端到端链路逐字节等价', bytes(o) == bytes(n), f'{len(n)} 字节')
+
+# ---------- F5 状态机 pycdc 痕迹清除 ----------
+sm_node = next(n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == 'MSN_Device_1_State_machine')
+sm_src = ast.get_source_segment(src, sm_node)
+sm_cnt = sm_src.count('if State_machine ==')
+report('F5 状态机 None==N 已修复(6处)',
+       'if None ==' not in src and sm_cnt == 6,
+       f'状态机函数内比较 {sm_cnt} 处')
+
+# ---------- F6 两处线程目标替换 ----------
+cnt_new = src.count('target=capture_loop_60fps')
+report('F6 两处截图线程已切换到 60fps 选屏循环',
+       cnt_new == 2 and 'target=Screen_Date_get' not in src,
+       f'新目标 {cnt_new} 处')
+
+# ---------- F7-F10 新版界面交互逻辑 ----------
+# F7: 状态下拉包含 6 个指定状态名，确认按钮把选中项写入 State_machine
+state_names_ok = (
+    "STATE_NAMES = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册', '电子时钟', 'PC投屏']" in src
+)
+sm_node2 = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'UI_Page')
+ui_src = ast.get_source_segment(src, sm_node2)
+confirm_ok = ('UI_STATE_COMBO.current()' in ui_src
+              and 'State_machine = sel' in ui_src
+              and 'State_change = 1' in ui_src)
+report('F7 状态下拉6项 + 确认写入 State_machine', state_names_ok and confirm_ok,
+       f'names={state_names_ok}, confirm={confirm_ok}')
+
+# F8: 当前状态标签用【】包住状态名，且由主线程 after 轮询同步（非状态机线程）
+bracket_ok = "UI_STATE_LABEL.config(text='设备当前：【%s】'" in ui_src
+poll_ok = ('def _sync_ui' in ui_src and 'root.after(150, _sync_ui)' in ui_src
+           and 'UI_STATE_LABEL.config' in ui_src)
+report('F8 当前状态【】标识 + 主线程轮询同步', bracket_ok and poll_ok,
+       f'bracket={bracket_ok}, poll={poll_ok}')
+
+# F9: 条件可用 —— 颜色滑杆仅状态2/4，屏显来源仅状态5
+cond_ok = ("color_state = 'normal' if cur in (2, 4) else 'disabled'" in ui_src
+           and "src_state = 'readonly' if cur == 5 else 'disabled'" in ui_src
+           and "btn_state = 'normal' if cur == 5 else 'disabled'" in ui_src)
+report('F9 条件可用(自选色·时钟→滑杆/投屏→屏显来源)', cond_ok)
+
+# F10: 设置按钮显隐烧写区 + 窗口高度适配
+set_ok = ('def _toggle_burn' in ui_src and 'UI_BURN_VISIBLE = not UI_BURN_VISIBLE' in ui_src
+          and 'w.place_forget()' in ui_src and 'w.place(**w._msu2_place)' in ui_src)
+report('F10 设置按钮显隐烧写区 + 窗口高度适配', set_ok and ('Show_H = 600' in src or 'Show_H = 680' in src) and 'Show_W = 800' in src,
+       f'toggle={set_ok}')
+
+# ---------- F11 全局名闭环 ----------
+tree = ast.parse(src)
+module_names = set()
+for node in tree.body:
+    if isinstance(node, ast.Assign):
+        for t in node.targets:
+            if isinstance(t, ast.Name): module_names.add(t.id)
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        module_names.add(node.target.id)
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        module_names.add(node.name)
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        for a in node.names:
+            module_names.add(a.asname or (a.name.split('.')[0] if a.name != '*' else '*'))
+bi = set(dir(builtins))
+missing_all = []
+for node in ast.walk(tree):
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)): continue
+    params = {a.arg for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)}
+    if node.args.vararg: params.add(node.args.vararg.arg)
+    if node.args.kwarg: params.add(node.args.kwarg.arg)
+    local, declared, imported = set(), set(), set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Global): declared.update(sub.names)
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store): local.add(sub.id)
+        if isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str): local.add(sub.name)
+        if isinstance(sub, ast.Import):
+            for a in sub.names: imported.add(a.asname or a.name.split('.')[0])
+    miss = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in \
+           (local | params | declared | imported | module_names | bi) and '*' not in module_names:
+            miss.add(sub.id)
+    if miss: missing_all.append((node.name, sorted(miss)))
+report('F11 全局名引用闭环(无 UnboundLocalError/NameError 隐患)',
+       not missing_all, str(missing_all[:3]))
+
+# ---------- F12 选屏状态线程安全 ----------
+mod.set_selected_monitor(2, total=3)
+a = mod.get_selected_monitor()
+d1 = mod.consume_display_change()
+d2 = mod.consume_display_change()
+mod.set_selected_monitor(99, total=3)   # 越界裁剪
+b = mod.get_selected_monitor()
+report('F12 屏显来源状态线程安全与越界裁剪',
+       a == 2 and d1 is True and d2 is False and b == 2,
+       f'get={a}, dirty={d1}/{d2}, clamp={b}')
+
+# ---------- F13 状态机修复的字节码证据 ----------
+ins = list(dis.get_instructions(ORIG_SM))
+eq_pairs = set()
+for i in range(1, len(ins)):
+    if (ins[i].opname == 'COMPARE_OP' and ins[i].argval == '==' and
+            ins[i-1].opname == 'LOAD_GLOBAL' and ins[i-1].argval == 'State_machine'):
+        eq_pairs.add(str(ins[i-2].argval) if i >= 2 else '')
+# 更稳妥：取比较指令前一个常量
+eq_pairs = set()
+for i in range(1, len(ins)):
+    if ins[i].opname == 'COMPARE_OP' and ins[i].argval == '==':
+        for j in (i-1, i-2):
+            if j >= 0 and ins[j].opname == 'LOAD_GLOBAL' and ins[j].argval == 'State_machine':
+                for k in (j-1, j+1):
+                    if 0 <= k < len(ins) and ins[k].opname == 'LOAD_CONST':
+                        eq_pairs.add(str(ins[k].argval))
+report('F13 状态机修复有原始字节码证据',
+       {'0','1','2','3','4','5'}.issubset(eq_pairs), f'原始比较常量={sorted(eq_pairs)}')
+
+# ---------- F14 采集链路复用原始压缩函数 ----------
+loop = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'capture_loop_60fps')
+calls = {n.func.id for n in ast.walk(loop) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+report('F14 采集循环复用 Screen_Date_Process(协议不变)',
+       'Screen_Date_Process' in calls, f'calls={sorted(calls)}')
+
+# ---------- F15 字体下拉替代路径+浏览按钮 ----------
+ui_src2 = ast.get_source_segment(src, sm_node2)
+# 字体行位于「时钟背景」行下方、「闪存固件」行上方
+order_ok = (ui_src2.find('时钟背景') < ui_src2.find("_yf = _burn_y0 + 1 * _burn_row_h")
+            < ui_src2.find('闪存固件'))
+font_static_ok = (
+    'def _scan_font_files()' in src and
+    'def _build_font_items()' in src and
+    'def Set_clock_font(' in src and
+    'Get_clock_font' not in src and
+    "font=(_fam, 14)" in ui_src2 and          # 可见项用对应字体显示 1234567890
+    "text='1234567890'" in ui_src2 and
+    "text='选择字体'" in ui_src2 and          # 正常可选按钮，非灰色 Canvas
+    "_font_preview" not in ui_src2 and        # 去掉灰色预览框及其描述
+    '点击选择本机字体' not in ui_src2 and
+    '_vis = 11' in ui_src2.replace('_fw, _row_h, _vis = 420, 30, 11', '_vis = 11') and  # 虚拟化：只渲染可见行，消除卡顿
+    '_slots' in ui_src2 and
+    order_ok
+)
+report('F15 字体行(正常按钮+虚拟化下拉)位于时钟背景与闪存固件之间',
+       font_static_ok, f'静态特征={font_static_ok}, 行序={order_ok}')
+
+# ---------- F16 本机字体枚举 + 字库生成 ----------
+try:
+    _items = mod._build_font_items()
+    _with_path = [p for _, p in _items if p]
+    _blob = mod.gen_ascii_font_bin(_with_path[0]) if _with_path else b''
+    report('F16 本机字体枚举与字库生成',
+           len(_items) > 0 and len(_blob) == 37888,
+           f'本机字体={len(_items)}, 有文件路径={len(_with_path)}, 字库={len(_blob)}B(148页)')
+except Exception as e:
+    report('F16 本机字体枚举与字库生成', False, f'异常={e}')
+
+# ---------- F17 字库生成绕开 raqm + 秒数复选框 ----------
+gen_node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == 'gen_ascii_font_bin')
+gen_src = ast.get_source_segment(src, gen_node)
+raqm_ok = ('Layout.BASIC' in gen_src and
+           'layout_engine=_BASIC' in gen_src and
+           'code < 32' in gen_src)              # 跳过控制字符 + 强制 BASIC 布局
+check_ok = ('tk.Checkbutton' in ui_src2 and
+            "text='显示秒数'" in ui_src2 and
+            'tk.Radiobutton' not in ui_src2 and  # radio 已全部移除
+            '_sec_var = tk.IntVar(value=0)' in ui_src2)  # 默认不选中
+report('F17 字库BASIC布局(绕开raqm) + 显示秒数复选框默认不选中',
+       raqm_ok and check_ok, f'raqm={raqm_ok}, 复选框={check_ok}')
+
+# ---------- F18 HH:MM:SS 同行 + 时钟颜色联动 ----------
+hms_node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == '_draw_clock_hms')
+hms_src = ast.get_source_segment(src, hms_node)
+time_node = next(n for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name == 'show_PC_time')
+time_src = ast.get_source_segment(src, time_node)
+# V1.41 布局：显示秒时同屏两种字号。时/分 24×40 大字；秒 16×27(宽高均2/3)
+# 1:1 显示杜绝变形；不显示秒时恢复原生 32×64 大字。
+hms_ok = ('LCD_Photo_wb_MIX' in hms_src and
+          '_digit_big(' in hms_src and '_digit_sec(' in hms_src and
+          '_DW, _DH = 24, 40' in hms_src and          # 时/分字模与显示同为 24×40(大字)
+          '_SW, _SH = 16, 27' in hms_src and          # 秒字模与显示同为 16×27(2/3)
+          '_min_right' in hms_src and                 # 右对齐分钟右缘
+          'sx = _min_right - _sw_row' in hms_src and
+          'num_add + 128 + _d' in hms_src and         # 段B 时/分字模页寻址
+          'num_add + 138 + _d' in hms_src and         # 段C 秒字模页寻址
+          '18, 36' not in hms_src and '12, 24' not in hms_src and  # 无旧缩放
+          'SHOW_SECONDS' in time_src and
+          '_draw_clock_hms(' in time_src and
+          'LCD_ASCII_32X64_MIX' in time_src)         # 不显示秒=原生32×64大字
+# 时钟色跟随 color_use；默认蓝(0,0,31)；状态2红/状态4蓝；选择器仅2/4可用
+color_ok = ('FC = color_use if color_use else BLUE' in time_src and
+            'cur in (2, 4)' in ui_src2 and
+            's1.set(31); s2.set(0); s3.set(0)' in ui_src2 and
+            's1.set(0); s2.set(0); s3.set(31)' in ui_src2 and
+            '_last_color_state' in src)
+report('F18 时分上行+秒下行(2/3高右对齐) + 时钟蓝/自选红/选择器仅2·4',
+       hms_ok and color_ok, f'布局={hms_ok}, 颜色联动={color_ok}')
+
+# ---------- F19 V1.41 三段字库 + 1:1 显示根治变形 ----------
+# 依据开发指南第22章：LCD_Photo_wb_MIX 宽高必须与存储字模实际尺寸一致。
+# 字库三段：32×64(不显示秒大字) + 24×40(显示秒时/分) + 16×27(秒)，宽度均8倍数。
+gen_src = ast.get_source_segment(src, gen_node)
+seg_ok = ('_render(chr(code), 32, 64, size)' in gen_src and   # 段A 32×64 大字
+          '_render(str(d), 24, 40, size)' in gen_src and      # 段B 24×40 时/分
+          '_render(str(d), 16, 27, size)' in gen_src and      # 段C 16×27 秒
+          'w // 8' in gen_src and                             # 按字节对齐读取
+          '256 - len(data)' in gen_src)                        # 每字符占满1页
+# 实际生成字库验证三段页布局：
+#   段A'0'(页48) 32×64=256B；段B数字0(页128) 24×40=120B；段C数字0(页138) 16×27=54B
+try:
+    _items = mod._build_font_items()
+    _wp = [p for _, p in _items if p]
+    _blob = mod.gen_ascii_font_bin(_wp[0]) if _wp else b''
+    _pa = _blob[48 * 256:49 * 256]              # 段A: 整页 256B
+    _pb = _blob[128 * 256:128 * 256 + 120]      # 段B: 24×40=120B
+    _pc = _blob[138 * 256:138 * 256 + 54]       # 段C: 16×27=54B
+    pages_ok = (len(_blob) == 37888 and
+                any(_pa) and
+                any(_pb) and all(b == 0 for b in _blob[128 * 256 + 120:129 * 256]) and
+                any(_pc) and all(b == 0 for b in _blob[138 * 256 + 54:139 * 256]))
+except Exception:
+    pages_ok = False
+report('F19 三段字库(32×64/24×40/16×27) + 1:1显示根治变形',
+       seg_ok and pages_ok and hms_ok,
+       f'三段字模={seg_ok}, 页布局={pages_ok}, 显示1:1={hms_ok}')
+
+# ---------- F20 V1.42 不显示秒：冒号改色块 + 数字间距32 根治遮盖 ----------
+# 旧布局 x=8,40,64,88,120：冒号字符(x=64)与相邻数字间距仅24px<字宽32px，
+# 后画的冒号覆盖时/分数字右缘。修复：4 数字间距严格 32px、冒号用 LCD_Color_set
+# 色块（不占 32px 字宽）、整体居中 4*32+16=144 → x0=8。
+colon_ok = (
+    '_DX, _COLON_W = 32, 16' in time_src and            # 数字间距 32px + 冒号区宽
+    '4 * _DX + _COLON_W' in time_src and                # 整体居中计算
+    'LCD_ASCII_32X64_MIX(64, 8' not in time_src and     # 旧固定 x=64 冒号字符已移除
+    "LCD_ASCII_32X64_MIX(_x0 + _DX, 8" in time_src and  # 时个位 x0+32
+    'LCD_Color_set(_cxs' in time_src and                # 冒号用色块
+    '2 * _DX + (_COLON_W - 6) // 2' in time_src and     # 色块居于时/分之间空隙
+    '3 * _DX + _COLON_W' in time_src                    # 分个位 x0+3*32+16
+)
+report('F20 不显示秒冒号改色块 + 数字间距32(根治:遮盖时/分)',
+       colon_ok, f'冒号色块化+间距32={colon_ok}')
+
+# ---------- F21 投屏扩展：显示器 + 应用窗体统一投屏源 ----------
+# 静态断言 + mock Windows API 实测（沙箱非 Windows，只能虚拟 ctypes）
+import os as _os
+import time as _time
+
+f21_static = (
+    'def get_capture_source(' in src and
+    'def set_capture_source(' in src and
+    "{'kind': 'monitor', 'index': 1, 'hwnd': 0, 'title': ''}" in src and
+    'def enumerate_windows(' in src and
+    'user32.EnumWindows(' in src and
+    'user32.IsWindowVisible(' in src and
+    'pid.value == self_pid' in src and          # 过滤自身窗口
+    "'── 应用窗体 ──'" in src and                # 统一下拉分组
+    'def bring_window_to_front(' in src and
+    'SetForegroundWindow' in src and
+    'def grab_window(' in src and
+    'def grab_rect(' in src and
+    "if src['kind'] == 'window':" in src and    # 采集循环按源类型分支
+    "display_capture.grab_window(src['hwnd']" in src and  # 兼容新增 anti_occlusion 参数
+    '_win_missing_n' in src and                 # 窗体失效去抖日志
+    "text='投屏来源'" in src                      # UI 标签已改
+)
+
+def _f21_node(name):
+    return next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == name)
+
+def _f21_module(*names):
+    m = ast.Module(body=[_f21_node(n) for n in names], type_ignores=[])
+    ast.fix_missing_locations(m)
+    return m
+
+class _Buf:
+    def __init__(self, n): self.value = ''
+class _DWORD:
+    def __init__(self): self.value = 0
+class _RECT:
+    def __init__(self): self.left = self.top = self.right = self.bottom = 0
+
+_f21_wins = [
+    (11, True,  'Chrome 浏览器', 900, (0, 0, 1920, 1080)),   # 保留
+    (12, False, '隐藏窗口',       900, (0, 0, 800, 600)),    # 过滤:不可见
+    (13, True,  '',               900, (0, 0, 800, 600)),    # 过滤:无标题
+    (14, True,  '自身程序', _os.getpid(), (0, 0, 800, 600)), # 过滤:自身
+    (15, True,  '小提示条',       900, (0, 0, 100, 50)),     # 过滤:过小
+    (16, True,  'Chrome 浏览器', 900, (0, 0, 800, 600)),     # 过滤:同名重复
+    (17, True,  '微信',           901, (100, 100, 900, 700)),# 保留
+    (18, True,  'Program Manager',900, (0, 0, 1920, 1080)),  # 过滤:系统壳
+]
+
+class _U32Enum:
+    def IsWindowVisible(self, h): return next(w[1] for w in _f21_wins if w[0] == h)
+    def GetWindowTextLengthW(self, h): return len(next(w[2] for w in _f21_wins if w[0] == h))
+    def GetWindowTextW(self, h, b, n): b.value = next(w[2] for w in _f21_wins if w[0] == h)
+    def GetWindowThreadProcessId(self, h, p): p.value = next(w[3] for w in _f21_wins if w[0] == h)
+    def GetWindowRect(self, h, r):
+        l, t, rr, b = next(w[4] for w in _f21_wins if w[0] == h)
+        r.left, r.top, r.right, r.bottom = l, t, rr, b
+        return True
+    def EnumWindows(self, proc, lp):
+        for w in _f21_wins:
+            if proc(w[0], lp) is False: break
+
+class _Ctx:
+    monitors = [{'left': 0, 'top': 0, 'width': 1920, 'height': 1080},
+                {'left': 0, 'top': 0, 'width': 1280, 'height': 720},
+                {'left': 1280, 'top': 0, 'width': 800, 'height': 600}]
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+
+class _MSSMod:
+    def mss(self): return _Ctx()
+
+_ctypes_saved = sys.modules.get('ctypes')
+_platform_saved = sys.platform
+f21_enum_ok = f21_sources_ok = f21_grab_ok = False
+try:
+    fake_ct = types.ModuleType('ctypes')
+    fake_ct.windll = types.SimpleNamespace(user32=_U32Enum())
+    fake_ct.WINFUNCTYPE = lambda *a: (lambda f: f)
+    fake_ct.create_unicode_buffer = _Buf
+    fake_ct.byref = lambda x: x
+    wt = types.ModuleType('ctypes.wintypes')
+    wt.BOOL, wt.HWND, wt.LPARAM = bool, int, int
+    wt.DWORD, wt.RECT = _DWORD, _RECT
+    fake_ct.wintypes = wt
+    sys.modules['ctypes'] = fake_ct
+    sys.platform = 'win32'
+
+    ns = {'sys': sys, 'os': _os, 'print': print}
+    exec(compile(_f21_module('enumerate_monitors', 'enumerate_windows',
+                             'enumerate_capture_sources'), '<f21-enum>', 'exec'), ns)
+    _wins = ns['enumerate_windows']()
+    f21_enum_ok = (_wins == [(11, 'Chrome 浏览器'), (17, '微信')])
+    _sources = ns['enumerate_capture_sources'](_MSSMod())
+    f21_sources_ok = (
+        len(_sources) == 6 and
+        all(s['kind'] == 'monitor' for s, _ in _sources[:3]) and
+        _sources[3][0] is None and '应用窗体' in _sources[3][1] and
+        _sources[4][0]['kind'] == 'window' and _sources[4][0]['hwnd'] == 11
+    )
+
+    # 抓窗分支：按窗口矩形抓屏 + 失效返回 None
+    class _Raw:
+        def __init__(self, w, h):
+            self.bgra = bytes(w * h * 4); self.width = w; self.height = h
+    class _Sct:
+        def __init__(self): self.regions = []
+        def grab(self, region):
+            self.regions.append(region)
+            return _Raw(region['width'], region['height'])
+    class _U32Grab:
+        def IsWindow(self, h): return h in (11, 17)
+        def IsIconic(self, h): return False
+        def GetWindowRect(self, h, r):
+            l, t, rr, b = next(w[4] for w in _f21_wins if w[0] == h)
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return True
+    fake_ct.windll = types.SimpleNamespace(user32=_U32Grab())
+    wt.RECT = _RECT
+    cls = next(n for n in tree.body
+               if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
+    ns2 = {'sys': sys, 'time': _time, 'np': np, 'print': print}
+    exec(compile(cm, '<f21-grab>', 'exec'), ns2)
+    cap = ns2['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    sct = _Sct(); cap._sct = sct
+    frm = cap.grab_window(11)
+    f21_grab_ok = (frm is not None and frm.shape == (1080, 1920, 3) and
+                   sct.regions == [{'left': 0, 'top': 0, 'width': 1920, 'height': 1080}] and
+                   cap.grab_window(999) is None)
+finally:
+    sys.platform = _platform_saved
+    if _ctypes_saved is not None:
+        sys.modules['ctypes'] = _ctypes_saved
+    else:
+        sys.modules.pop('ctypes', None)
+
+report('F21 投屏扩展：窗体枚举过滤 + 统一源 + 抓窗分支',
+       f21_static and f21_enum_ok and f21_sources_ok and f21_grab_ok,
+       f'静态={f21_static}, 枚举过滤={f21_enum_ok}, 源合并={f21_sources_ok}, 抓窗={f21_grab_ok}')
+
+# ---------- F22 抗遮挡：PrintWindow 优先 + 全黑回退 + 黑名单 ----------
+f22_static = (
+    'def _is_blank(' in src and
+    'def _grab_printwindow(' in src and
+    'u.PrintWindow(hwnd, memdc, 2)' in src and     # PW_RENDERFULLCONTENT
+    'gdi.GetBitmapBits(' in src and
+    'np.max(frm) <= 8' in src and                  # 全黑判定
+    '_pw_blacklist' in src and                     # 失败 hwnd 缓存
+    'def grab_window(self, hwnd, anti_occlusion=False)' in src and
+    'bring_window_to_front(hwnd)' in src and
+    'def get_anti_occlusion(' in src and
+    'def set_anti_occlusion(' in src and
+    'get_anti_occlusion())' in src and             # 采集循环传参
+    "text='抗遮挡'" in src and
+    'tk.IntVar(value=0)' in src and                # 默认关闭
+    '窗体投屏已自动开启抗遮挡(WGC)' in src and      # V1.46 选窗体自动开抗遮挡
+    'wgc_stop()' in src                            # 切回显示器释放 WGC
+)
+
+class _RawBuf:
+    def __init__(self, n): self.raw = b'\x00' * n
+class _Rect3:
+    def __init__(self): self.left = self.top = self.right = self.bottom = 0
+
+class _U32Print:
+    def __init__(self): self.front_calls = []; self.print_calls = 0
+    def IsWindow(self, h): return True
+    def IsIconic(self, h): return False
+    def GetWindowDC(self, h): return 1
+    def ReleaseDC(self, h, dc): pass
+    def PrintWindow(self, h, dc, flag): self.print_calls += 1; return True
+    def GetWindowRect(self, h, r):
+        r.left, r.top, r.right, r.bottom = 0, 0, 4, 3
+        return True
+    def SetForegroundWindow(self, h): self.front_calls.append(h); return True
+
+class _GDI:
+    def __init__(self): self.fill = 'content'
+    def CreateCompatibleDC(self, hdc): return 2
+    def CreateCompatibleBitmap(self, hdc, w, h): return 3
+    def SelectObject(self, dc, bmp): return 0
+    def GetBitmapBits(self, bmp, size, buf):
+        if self.fill == 'black':
+            data = b'\x00' * size
+        else:
+            rows = []
+            for y in range(3):
+                row = []
+                for x in range(4):
+                    px = (255, 255, 255, 255) if (x, y) == (1, 1) else (30, 30, 30, 255)
+                    row.extend(bytes(px))
+                rows.append(bytes(row))
+            data = b''.join(rows)
+        buf.raw = data[:size]
+        return size
+    def DeleteObject(self, b): pass
+    def DeleteDC(self, d): pass
+
+f22_ok = False
+_ct2_saved, _pl2_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct = types.ModuleType('ctypes')
+    gu, gg = _U32Print(), _GDI()
+    fake_ct.windll = types.SimpleNamespace(user32=gu, gdi32=gg)
+    fake_ct.create_string_buffer = _RawBuf
+    fake_ct.byref = lambda x: x
+    wt = types.ModuleType('ctypes.wintypes'); wt.RECT = _Rect3
+    fake_ct.wintypes = wt
+    sys.modules['ctypes'] = fake_ct
+    sys.platform = 'win32'
+
+    ns = {'sys': sys, 'time': _time, 'np': np, 'print': print}
+    blank_mod = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank_mod)
+    exec(compile(blank_mod, '<f22-blank>', 'exec'), ns)
+    cls = next(n for n in tree.body
+               if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
+    ns['bring_window_to_front'] = lambda h: gu.front_calls.append(h)
+    ns['wgc_ensure'] = lambda h: 'failed'      # F22 只测 PrintWindow 降级链
+    ns['wgc_get_frame'] = lambda: None
+    exec(compile(cm, '<f22-print>', 'exec'), ns)
+
+    cap = ns['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    sct = _Sct(); cap._sct = sct
+
+    # 1) 正常 PrintWindow：返回正确 RGB，不走矩形抓屏
+    frm = cap.grab_window(11, anti_occlusion=True)
+    ok1 = (frm is not None and frm.shape == (3, 4, 3) and
+           frm[1, 1].tolist() == [255, 255, 255] and not sct.regions)
+
+    # 2) 全黑：回退置前+矩形抓屏，并拉黑该 hwnd
+    gg.fill = 'black'
+    cap.grab_window(12, anti_occlusion=True)
+    ok2 = bool(sct.regions) and 12 in cap._pw_blacklist and 12 in gu.front_calls
+
+    # 3) 黑名单后不再重试 PrintWindow
+    gg.fill = 'content'
+    n_before = gu.print_calls
+    cap.grab_window(12, anti_occlusion=True)
+    ok3 = (gu.print_calls == n_before)
+
+    f22_ok = ok1 and ok2 and ok3
+finally:
+    sys.platform = _pl2_saved
+    if _ct2_saved is not None:
+        sys.modules['ctypes'] = _ct2_saved
+    else:
+        sys.modules.pop('ctypes', None)
+
+report('F22 抗遮挡：PrintWindow抓图 + 全黑回退 + 失败黑名单',
+       f22_static and f22_ok,
+       f'静态={f22_static}, mock实测={f22_ok}')
+
+# ---------- F23 WGC 抗遮挡：系统级窗口捕获 + 状态机 ----------
+# Wine 无 WGC API，用 mock windows_capture 验证状态机与降级链静态特征
+f23_static = (
+    'def wgc_start(' in src and
+    'def wgc_stop(' in src and
+    'def wgc_ensure(' in src and
+    'def wgc_get_frame(' in src and
+    'from windows_capture import WindowsCapture' in src and
+    'window_hwnd=hwnd' in src and                 # 按句柄捕获而非标题匹配
+    'start_free_threaded()' in src and            # 后台线程，不阻塞采集
+    "if wgc_ensure(hwnd) == 'ready':" in src and  # grab_window 优先 WGC
+    'wgc_get_frame()' in src and
+    '_WGC_STATE[\'fail_hwnds\']' in src and        # 失败 hwnd 缓存
+    '释放 WGC 捕获会话' in src                     # 关闭窗口时清理
+)
+
+class _FakeFrame:
+    def __init__(self):
+        a = np.full((3, 4, 4), 30, dtype=np.uint8)
+        a[1, 1] = (255, 255, 255, 255)             # BGRA 白点
+        self.frame_buffer = a
+
+class _FakeCtrl:
+    def __init__(self): self.stopped = False
+    def stop(self): self.stopped = True
+
+class _FakeWC:
+    made = []
+    def __init__(self, **kw):
+        self.kw = kw
+        self.frame_handler = self.closed_handler = None
+        self.ctrl = _FakeCtrl()
+        _FakeWC.made.append(self)
+    def event(self, handler):
+        if handler.__name__ == 'on_frame_arrived': self.frame_handler = handler
+        elif handler.__name__ == 'on_closed': self.closed_handler = handler
+        return handler
+    def start_free_threaded(self): return self.ctrl
+    def emit(self): self.frame_handler(_FakeFrame(), self.ctrl)
+
+f23_ok = False
+_wc_saved = sys.modules.get('windows_capture')
+_pl3_saved = sys.platform
+try:
+    fake_wc = types.ModuleType('windows_capture')
+    fake_wc.WindowsCapture = _FakeWC
+    sys.modules['windows_capture'] = fake_wc
+    sys.platform = 'win32'
+
+    ns = {'sys': sys, 'np': np, 'time': _time,
+          'threading': __import__('threading'), 'print': print}
+    ns['_WGC_LOCK'] = __import__('threading').Lock()
+    ns['_WGC_STATE'] = {'ctrl': None, 'hwnd': 0, 'frame': None, 'ts': 0.0,
+                        'start_ts': 0.0, 'error': '', 'fail_hwnds': set()}
+    wm = ast.Module(body=[_f21_node(n) for n in
+                          ('wgc_stop', 'wgc_start', 'wgc_get_frame', 'wgc_ensure')],
+                    type_ignores=[])
+    ast.fix_missing_locations(wm)
+    exec(compile(wm, '<f23-wgc>', 'exec'), ns)
+
+    st_pending = ns['wgc_ensure'](11)
+    kw_ok = (_FakeWC.made and _FakeWC.made[-1].kw.get('window_hwnd') == 11 and
+             _FakeWC.made[-1].kw.get('draw_border') is False)
+    _FakeWC.made[-1].emit()
+    st_ready = ns['wgc_ensure'](11)
+    frm = ns['wgc_get_frame']()
+    frame_ok = (frm is not None and frm.shape == (3, 4, 3) and
+                frm[1, 1].tolist() == [255, 255, 255])
+    # 超时 → failed 并缓存
+    ns['_WGC_STATE']['ts'] = 0.0
+    ns['_WGC_STATE']['start_ts'] = _time.time() - 2.0
+    st_timeout = ns['wgc_ensure'](11)
+    st_cached = ns['wgc_ensure'](11)
+    n_made = len(_FakeWC.made)
+    ns['wgc_ensure'](11)
+    cache_ok = (st_timeout == 'failed' and st_cached == 'failed' and
+                len(_FakeWC.made) == n_made)      # 缓存命中不再新建
+    ns['wgc_stop']()
+    f23_ok = (st_pending == 'pending' and kw_ok and st_ready == 'ready' and
+              frame_ok and cache_ok and ns['wgc_get_frame']() is None)
+finally:
+    sys.platform = _pl3_saved
+    if _wc_saved is not None:
+        sys.modules['windows_capture'] = _wc_saved
+    else:
+        sys.modules.pop('windows_capture', None)
+
+report('F23 WGC系统级捕获：按hwnd启动 + 帧缓冲 + 超时降级',
+       f23_static and f23_ok,
+       f'静态={f23_static}, mock状态机={f23_ok}')
+
+# ---------- F24 选窗体自动开启抗遮挡 ----------
+# 用户日志显示选了窗体但没勾抗遮挡→仍按矩形抓屏→被遮罩污染。
+# 修复：_on_source_select 选中 window 源时自动勾选抗遮挡并置前。
+f24_ok = (
+    '窗体投屏已自动开启抗遮挡(WGC)' in src and
+    'if not get_anti_occlusion():' in src and
+    '_ANTI_VAR.set(1)' in src and
+    'set_anti_occlusion(True)' in src and
+    "else:\n                # 切回显示器：WGC 只对窗体有用，主动释放会话\n                wgc_stop()" in src
+)
+report('F24 选窗体自动开启抗遮挡(不必手动勾选)', f24_ok, f'自动开启={f24_ok}')
+
+# ---------- 汇总 ----------
+print('\n' + '=' * 56)
+print(f'结果: {len(PASS)} PASS / {len(FAIL)} FAIL  (共 {len(PASS)+len(FAIL)} 项)')
+if FAIL:
+    print('失败项:', FAIL)
+print('=' * 56)
+sys.exit(1 if FAIL else 0)
