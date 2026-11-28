@@ -2756,3 +2756,62 @@ else:
 `MSU2_MINI_DemoV1.52_最终版.exe` / `.py`。
 
 > 真机验证要点：歌词窗仍按高度等比大字显示；切回桌面/普通窗体投屏应恢复满屏按长宽比例缩放，不再只显示左侧一条。
+
+---
+
+## 第六十八章：V1.53 —— 窗体移出桌面外仍能捕获（stale 复用 + 超界检测 + 节流重试）
+
+### 68.1 问题
+
+用户反馈："重新检查下 监控窗体 移除 桌面外部分 还是不再正常显示。"
+
+V1.52 在窗体拖到桌面边缘/移出屏幕外时，屏幕外的部分无法继续显示。此前 V1.50 已修过一次"时好时坏"（`wgc_ensure` 静止误判），但本轮是另一组根因叠加。
+
+### 68.2 根因（三条链路同时失效）
+
+1. **WGC 帧过期被丢弃**：窗体移出屏幕外后往往静止，WGC 不再推新帧。V1.50 的 `wgc_get_frame(max_age=1.0)` 超过 1 秒就返回 `None`，于是误以为无帧。
+2. **PrintWindow 永久黑名单**：V1.44 起失败 hwnd 被永久加入 `_pw_blacklist`。屏幕外场景下 PrintWindow 一次失败后，即便窗口回到屏幕内也永不重试，永久降级。
+3. **矩形抓屏抓黑边**：`grab_rect()` 用 mss 抓屏幕像素，窗体移出屏幕外的部分根本没有像素，抓到的全是桌面黑边/错误画面，覆盖掉上一帧正确内容。
+
+### 68.3 改造
+
+- **WGC stale 复用**：新增 `allow_stale` 参数：
+  ```python
+  def wgc_get_frame(max_age=1.0, allow_stale=False):
+      ...
+      if (time.time() - ts) > max_age and not allow_stale:
+          return None
+      return frm
+  ```
+  普通路径用 `max_age=6.0, allow_stale=True`——只要 WGC 会话曾收到过帧，就复用最后一帧，**绝不因"静止"丢帧**。这是捕获屏幕外部分的唯一可靠路径。BGRA 歌词路径同样支持 `allow_stale`。
+- **PrintWindow 节流重试**：删除 `_pw_blacklist` 永久拉黑，改为 `_pw_retry_ts` 时间戳节流（0.5 秒一次）：
+  ```python
+  if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.5:
+      self._pw_retry_ts = now
+      frm = self._grab_printwindow(hwnd)
+  ```
+  窗口移出屏幕外时 PW 失败不再永久封死，回到屏幕内可自动恢复。
+- **矩形超界检测**：新增 `DisplayCapture._virtual_screen_bounds()`（读 `SM_XVIRTUALSCREEN` 等 4 个指标，含多屏负坐标）与 `rect_outside_screen(rect)`：
+  ```python
+  return left < vx or top < vy or right > vr or bottom > vb
+  ```
+  矩形抓屏兜底前先判断，超界则**放弃并保留上一帧**，不抓错误黑边。
+- **抓屏路径诊断**：新增 `_diag_capture(hwnd, path, detail)`，同一 `(hwnd, path)` 每 3 秒最多一条日志（去抖），输出矩形与超界状态。真机据此可判断当前走 `普通-WGC` / `普通-PrintWindow` / `普通-矩形超界放弃` / `普通-矩形抓屏`。
+
+### 68.4 验证
+
+- 语法通过；回归 **32 PASS / 0 FAIL**（新增 F32：静态扫描 10 项 + 行为子项）。
+- F32 行为：① 伪造 30 秒前的 WGC 帧，`allow_stale=True` 仍复用、`False` 返回 `None`；② `rect_outside_screen` 对全内 `(100,100,800,600)` 判 `False`、右侧超界 `(1700,100,400,600)` 与负坐标 `(-200,100,500,600)` 判 `True`。
+- 行为测试用 `object.__new__(DisplayCapture)` 绕过 `__init__`，避免无显示沙箱连接 X display 失败。
+- Wine/PyInstaller 打包成功，`MSU2_MINI_DemoV1.53_最终版.exe`（31MB，含 `windows_capture.pyd`，sha256 `534da636…52aece`）。
+
+### 68.5 局限
+
+- stale 复用意味着窗口被拖走后 LCD 上定格的是最后一帧（不会变成黑屏，但也不会更新为新内容）。这是"移出屏幕外无像素可抓"的物理限制下的最优解；若窗口有部分仍在屏幕内且 WGC 仍推帧，则会正常更新。
+- 诊断日志仅在 stderr/日志区输出，`windowed` 模式下需通过程序内日志区查看。
+- `allow_stale=True` 的 6 秒窗口是经验值；若窗口长时间静止且期间内容变化（如后台播放视频），LCD 会停留在 6 秒前的帧。
+
+### 68.6 交付
+`MSU2_MINI_DemoV1.53_最终版.exe` / `.py`。
+
+> 真机验证要点：把监控窗体拖到桌面边缘/移出屏幕外，LCD 应保留窗体最后一帧而非黑边/白屏；程序日志区应出现 `[抓屏诊断] hwnd=... 路径=普通-WGC` 或 `普通-矩形超界放弃`，据此确认抓屏路径。

@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.52_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.53_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -541,9 +541,9 @@ f22_static = (
     'u.PrintWindow(hwnd, memdc, 2)' in src and     # PW_RENDERFULLCONTENT
     'gdi.GetBitmapBits(' in src and
     'np.max(frm) <= 8' in src and                  # 全黑判定
-    '_pw_blacklist' in src and                     # 失败 hwnd 缓存
+    '_pw_retry_ts' in src and                      # V1.53 节流重试(取消永久拉黑)
     'def grab_window(self, hwnd, anti_occlusion=False, lyrics_black=False)' in src and
-    'bring_window_to_front(hwnd)' in src and
+    'def bring_window_to_front(hwnd):' in src and
     'def get_anti_occlusion(' in src and
     'def set_anti_occlusion(' in src and
     'get_anti_occlusion(),' in src and             # 采集循环传参(V1.47 三参数)
@@ -615,7 +615,7 @@ try:
     cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
     ns['bring_window_to_front'] = lambda h: gu.front_calls.append(h)
     ns['wgc_ensure'] = lambda h: 'failed'      # F22 只测 PrintWindow 降级链
-    ns['wgc_get_frame'] = lambda: None
+    ns['wgc_get_frame'] = lambda *a, **k: None  # V1.53 新签名(max_age,allow_stale)
     exec(compile(cm, '<f22-print>', 'exec'), ns)
 
     cap = ns['DisplayCapture'](backend='mss', mss_module=_MSSMod())
@@ -626,14 +626,15 @@ try:
     ok1 = (frm is not None and frm.shape == (3, 4, 3) and
            frm[1, 1].tolist() == [255, 255, 255] and not sct.regions)
 
-    # 2) 全黑：回退矩形抓屏(不置前)、拉黑该 hwnd
-    #    V1.49: 移除强制置前，避免窗体永在最前；front_calls 应为空
+    # 2) 全黑：回退矩形抓屏(不置前)。V1.53 取消永久拉黑，改节流重试
+    #    front_calls 应为空（滚动移除强制置前）
     gg.fill = 'black'
     cap.grab_window(12, anti_occlusion=True)
-    ok2 = (bool(sct.regions) and 12 in cap._pw_blacklist and
-           not gu.front_calls)
+    ok2 = (bool(sct.regions) and not gu.front_calls and
+           not hasattr(cap, '_pw_blacklist'))   # 确认已无永久黑名单
 
-    # 3) 黑名单后不再重试 PrintWindow
+    # 3) 节流期内(0.5s)不再重试 PrintWindow（但不再永久拉黑）
+    #    第2步刚触发过 PrintWindow 并设 _pw_retry_ts，紧接着调用应被节流挡住
     gg.fill = 'content'
     n_before = gu.print_calls
     cap.grab_window(12, anti_occlusion=True)
@@ -662,7 +663,7 @@ f23_static = (
     'window_hwnd=hwnd' in src and                 # 按句柄捕获而非标题匹配
     'start_free_threaded()' in src and            # 后台线程，不阻塞采集
     "if wgc_ensure(hwnd) == 'ready':" in src and  # grab_window 优先 WGC
-    'wgc_get_frame()' in src and
+    'wgc_get_frame(' in src and                   # V1.53 带 max_age/allow_stale 参数
     '_WGC_STATE[\'fail_hwnds\']' in src and        # 失败 hwnd 缓存
     '释放 WGC 捕获会话' in src                     # 关闭窗口时清理
 )
@@ -904,8 +905,8 @@ report('F26 纯歌词黑底合成(alpha+亮度双路径)', f26_static and f26_be
 
 # ---------- F27 歌词模式置前/白闪根治（V1.48 基础） ----------
 f27_static = (
-    'def wgc_get_frame_bgra(max_age=1.0):' in src and
-    'def wgc_get_frame(max_age=1.0):' in src and
+    'def wgc_get_frame_bgra(' in src and           # V1.53 加 allow_stale 参数
+    'def wgc_get_frame(' in src and
     'max_age=6.0' in src and                       # V1.49: 6s(非30s，避免复用白帧)
     '全白背景保护' in src and                       # 亮背景帧判黑
     'if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):' in src and
@@ -947,8 +948,8 @@ try:
                'bring_window_to_front')}
     calls27 = {'front': 0, 'pw': 0}
     mod.wgc_ensure = lambda h: 'failed'
-    mod.wgc_get_frame_bgra = lambda max_age=1.0: None
-    mod.wgc_get_frame = lambda max_age=1.0: None
+    mod.wgc_get_frame_bgra = lambda *a, **k: None
+    mod.wgc_get_frame = lambda *a, **k: None
     mod.bring_window_to_front = lambda h: calls27.__setitem__(
         'front', calls27['front'] + 1)
     try:
@@ -958,6 +959,7 @@ try:
         s27._grab_printwindow = lambda h: calls27.__setitem__(
             'pw', calls27['pw'] + 1)
         s27._black_frame = mod.DisplayCapture._black_frame
+        s27._diag_capture = lambda *a, **k: None   # V1.53 诊断日志桩
         frm27 = mod.DisplayCapture.grab_window(s27, 999, True, True)
         ok_hidden_black = (frm27 is not None and frm27.shape == (80, 160, 3)
                            and int(frm27.max()) == 0 and
@@ -1188,6 +1190,49 @@ except Exception as e:
 report('F31 V1.52：仅歌词按高度/其他按长宽比例(四种场景)',
        f31_static and f31_behavior,
        f'静态={f31_static} 行为={f31_behavior}')
+
+# ---------- F32 V1.53: 移出屏幕外仍能捕获 ----------
+f32_static = (
+    'def wgc_get_frame(max_age=1.0, allow_stale=False):' in src and
+    'def wgc_get_frame_bgra(max_age=1.0, allow_stale=False):' in src and
+    'def rect_outside_screen(self, rect):' in src and
+    ('def _virtual_screen_bounds(self):' in src or 'def _virtual_screen_bounds():' in src) and
+    'def _diag_capture(self, hwnd, path' in src and
+    'SM_XVIRTUALSCREEN' in src and
+    'allow_stale=True' in src and                  # WGC 取帧复用最后一帧
+    '_pw_retry_ts' in src and                      # 节流重试
+    'rect_outside_screen(rect)' in src and         # 矩形抓屏超界检测
+    '_pw_blacklist' not in src                     # 永久拉黑已移除
+)
+
+f32_behavior = False
+try:
+    # 1) allow_stale：帧过期(30s)仍复用最后一帧；不 allow_stale 则 None
+    _saved_frame = mod._WGC_STATE['frame']
+    _saved_ts = mod._WGC_STATE['ts']
+    with mod._WGC_LOCK:
+        mod._WGC_STATE['frame'] = np.zeros((80, 160, 3), dtype=np.uint8)
+        mod._WGC_STATE['ts'] = mod.time.time() - 30.0
+    stale_reused = (mod.wgc_get_frame(max_age=1.0, allow_stale=True) is not None)
+    stale_dropped = (mod.wgc_get_frame(max_age=1.0, allow_stale=False) is None)
+    with mod._WGC_LOCK:
+        mod._WGC_STATE['frame'] = _saved_frame
+        mod._WGC_STATE['ts'] = _saved_ts
+
+    # 2) rect_outside_screen：绕过 __init__ 避免在无显示沙箱中连接 X display
+    cap32 = object.__new__(mod.DisplayCapture)
+    cap32._virtual_screen_bounds = lambda: (0, 0, 1920, 1080)
+    inside = cap32.rect_outside_screen((100, 100, 800, 600))       # 全在内
+    edge_out = cap32.rect_outside_screen((1700, 100, 400, 600))    # 右侧超出
+    neg_out = cap32.rect_outside_screen((-200, 100, 500, 600))     # 左侧负坐标超出
+    ok_outside = (inside is False and edge_out is True and neg_out is True)
+
+    f32_behavior = stale_reused and stale_dropped and ok_outside
+except Exception as e:
+    print(f'  F32 行为异常: {e!r}')
+report('F32 V1.53：移出屏幕外仍能捕获(stale复用+超界检测+节流重试)',
+       f32_static and f32_behavior,
+       f'静态={f32_static} 行为={f32_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
