@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.48_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.49_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -514,7 +514,8 @@ try:
     cls = next(n for n in tree.body
                if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
     cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
-    ns2 = {'sys': sys, 'time': _time, 'np': np, 'print': print}
+    ns2 = {'sys': sys, 'time': _time, 'np': np, 'print': print,
+           '_is_layered_hwnd': lambda h: False}   # V1.49 动态分层桩(普通窗)
     exec(compile(cm, '<f21-grab>', 'exec'), ns2)
     cap = ns2['DisplayCapture'](backend='mss', mss_module=_MSSMod())
     sct = _Sct(); cap._sct = sct
@@ -604,7 +605,8 @@ try:
     sys.modules['ctypes'] = fake_ct
     sys.platform = 'win32'
 
-    ns = {'sys': sys, 'time': _time, 'np': np, 'print': print}
+    ns = {'sys': sys, 'time': _time, 'np': np, 'print': print,
+          '_is_layered_hwnd': lambda h: False}   # V1.49 动态分层桩(普通窗)
     blank_mod = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
     ast.fix_missing_locations(blank_mod)
     exec(compile(blank_mod, '<f22-blank>', 'exec'), ns)
@@ -624,10 +626,12 @@ try:
     ok1 = (frm is not None and frm.shape == (3, 4, 3) and
            frm[1, 1].tolist() == [255, 255, 255] and not sct.regions)
 
-    # 2) 全黑：回退置前+矩形抓屏，并拉黑该 hwnd
+    # 2) 全黑：回退矩形抓屏(不置前)、拉黑该 hwnd
+    #    V1.49: 移除强制置前，避免窗体永在最前；front_calls 应为空
     gg.fill = 'black'
     cap.grab_window(12, anti_occlusion=True)
-    ok2 = bool(sct.regions) and 12 in cap._pw_blacklist and 12 in gu.front_calls
+    ok2 = (bool(sct.regions) and 12 in cap._pw_blacklist and
+           not gu.front_calls)
 
     # 3) 黑名单后不再重试 PrintWindow
     gg.fill = 'content'
@@ -898,17 +902,16 @@ except Exception as e:
 report('F26 纯歌词黑底合成(alpha+亮度双路径)', f26_static and f26_behavior,
        f'静态={f26_static} 行为={f26_behavior}')
 
-# ---------- F27 歌词模式置前/白闪根治（V1.48） ----------
+# ---------- F27 歌词模式置前/白闪根治（V1.48 基础） ----------
 f27_static = (
     'def wgc_get_frame_bgra(max_age=1.0):' in src and
     'def wgc_get_frame(max_age=1.0):' in src and
-    'max_age=30.0' in src and                      # 歌词静止放宽过期
+    'max_age=6.0' in src and                       # V1.49: 6s(非30s，避免复用白帧)
     '全白背景保护' in src and                       # 亮背景帧判黑
     'if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):' in src and
     'return self._black_frame()' in src and
     'def _black_frame(' in src and
-    'if not is_lyrics:' in src and                 # 歌词窗不置前
-    '歌词窗不置前' in src
+    '不置前、不抢焦点' in src                       # V1.49: 选中源不置前
 )
 f27_behavior = False
 try:
@@ -974,6 +977,65 @@ except Exception as e:
 report('F27 歌词模式置前/白闪根治(隐藏黑帧+全白保护+过期放宽)',
        f27_static and f27_behavior,
        f'静态={f27_static} 行为={f27_behavior}')
+
+# ---------- F28 V1.49: 动态分层检测 + 保宽高比 + 白屏净化 + 无置前 ----------
+f28_static = (
+    'def _is_layered_hwnd(hwnd):' in src and
+    'if _is_layered_hwnd(hwnd):' in src and       # grab_window 开头强制纠正
+    'def resize_lyrics_letterbox(' in src and
+    'def sanitize_lyrics_frame(' in src and
+    'small = resize_lyrics_letterbox(frm, 160, 80)' in src and
+    'return sanitize_lyrics_frame(composed)' in src and
+    '不置前、不抢焦点' in src
+)
+# 源码里不应再有"选中置前"或"每帧置前"调用（仅函数定义保留）
+_body_bring_calls = [ln.strip() for ln in src.splitlines()
+                     if 'bring_window_to_front(' in ln and
+                     not ln.strip().startswith('def ')]
+f28_no_front = not _body_bring_calls
+
+f28_behavior = False
+try:
+    # 行为1：保宽高比缩放——16:1 歌词条压到 160×80 不应横向压扁
+    wide = np.zeros((20, 320, 3), dtype=np.uint8)
+    wide[:, 100:220] = 255                    # 中间白字块(120px 宽, 20px 高)
+    lb = mod.resize_lyrics_letterbox(wide, 160, 80)
+    # 等比缩放后内容宽 = 160(按宽度缩)，高 = 20*160/320=10；居中贴黑底
+    # 关键断言：内容区宽高比应接近原 6:1(120/20)，而非被拉成 1.5:1
+    nw = int(round(320 * min(160 / 320.0, 80 / 20.0)))  # = 160
+    nh = int(round(20 * min(160 / 320.0, 80 / 20.0)))   # = 10
+    ok_ratio = (lb.shape == (80, 160, 3) and nh == 10 and
+                int(lb[35:45, :].max()) >= 250 and      # 垂直居中在 y≈35~45
+                int(lb[0:30, :].max()) == 0)            # 上下黑边
+    # 行为2：白屏净化——整片亮帧 → 全黑
+    bright = np.full((80, 160, 3), 250, dtype=np.uint8)
+    sb = mod.sanitize_lyrics_frame(bright)
+    ok_bright_clean = (sb is not None and int(sb.max()) == 0)
+    # 行为3：白屏净化——正常黑底白字帧保留（不误伤）
+    normal = np.zeros((80, 160, 3), dtype=np.uint8)
+    normal[30:50, 40:120] = 255
+    sn = mod.sanitize_lyrics_frame(normal)
+    ok_normal_keep = (sn is not None and int(sn.max()) >= 250)
+    # 行为4：动态分层检测——_is_layered_hwnd 用 _win_exstyle 结果
+    saved_ex = mod._win_exstyle
+    mod._win_exstyle = lambda h: 0x00080000      # WS_EX_LAYERED
+    try:
+        layered_true = mod._is_layered_hwnd(1)
+    finally:
+        mod._win_exstyle = saved_ex
+    mod._win_exstyle = lambda h: 0
+    try:
+        layered_false = mod._is_layered_hwnd(1)
+    finally:
+        mod._win_exstyle = saved_ex
+    ok_layered = (layered_true is True and layered_false is False)
+    f28_behavior = (ok_ratio and ok_bright_clean and ok_normal_keep and
+                    ok_layered)
+except Exception as e:
+    print(f'  F28 行为异常: {e!r}')
+report('F28 V1.49：动态分层+保宽高比+白屏净化+零置前',
+       f28_static and f28_no_front and f28_behavior,
+       f'静态={f28_static} 零置前={f28_no_front} 行为={f28_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
