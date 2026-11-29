@@ -321,6 +321,34 @@
 - 回归 **42 PASS / 0 FAIL**（新增 F41 宽度、F42 完善者信息）。
 - exe 重建：984 条目、tcl/tk/wgc 齐全。构建环境修复：Wine 下 PyInstaller 因缺 `TCL_LIBRARY`/`TK_LIBRARY` 误判 tkinter 损坏，补环境变量后 hook 正常触发。
 
+## V1.62 稳定性修复批次（V1.61 源码同版本修订，2026-11-29）
+
+> 源码文件名仍为 `MSU2_MINI_DemoV1.61_最终版.py`；本批次以 F43~F46 标识，属 V1.61 的可靠性补丁。
+
+**用户反馈**：抗遮挡/歌词黑底有时不能防遮盖；刷新有时拿不到当前桌面窗体列表。
+
+### 抗遮挡 / 歌词黑底间歇失效
+
+| 根因 | 证据 | 修复 |
+|---|---|---|
+| **永久黑名单** | `wgc_ensure()` 把启动失败或 1.5s 内无首帧的 hwnd 永久加入 `fail_hwnds`，偶发一次初始化失败后该窗口再也不用 WGC | `fail_until`/`fail_count` 指数退避（1.5/3/6/12/24/30s 封顶），到期自动重试；拿到首帧 `_wgc_clear_fail()` 清零 |
+| **首帧空窗闪黑** | WGC 会话初始化到首帧需 1~3s，歌词路径此期间 PrintWindow 对分层透明窗常返回全黑，旧版直接返回黑帧 | 首帧宽限期 1.5s → 3.0s；`lyrics_fallback_frame()` 在 WGC/PW 都无帧时复用 `_last_lyrics_frame`，完全没有才黑底 |
+| **会话互踩** | 多窗口快速切换时 `wgc_start()` 无条件先 `wgc_stop()`，无退避会反复重建会话 | 退避期内直接 `failed` 且不调用 `wgc_start()`；选中窗口时 `_on_source_select()` 主动 `wgc_ensure(hwnd)` 预热 |
+
+### 刷新偶尔拿不到桌面窗体列表
+
+| 根因 | 修复 |
+|---|---|
+| `_on_refresh()` 把句柄刷新、显示器枚举、窗体枚举塞进一个 `try`，任一异常整体失败 | 拆分异常域；枚举失败保留上次成功列表；一个窗口都没有时 `root.after(200ms)` 自动重试一次 |
+| `enumerate_windows()` 按标题去重，同名不同窗口（多个资源管理器/Chrome）被丢 | 改按 **hwnd** 去重 |
+| callback 异常静默 `pass`，整体异常返回空列表 | 跳过去因统计日志 `窗体枚举跳过统计: {...}`；函数属性 `_last` 缓存上次成功结果供异常兜底 |
+
+### 验证
+
+- 回归 **46 PASS / 0 FAIL**。新增 F43（退避可恢复）、F44（歌词复用上一帧）、F45（hwnd 去重 + 异常保留）、F46（刷新异常域 + 200ms 重试），均为**行为级 mock** 而非仅静态字符串。
+- 历史断言同步：F21 同名窗口保留、F23 首帧宽限期 3.0s、F28 sanitize 调用形式。
+- 两种目录布局（平铺工作区 / 仓库分层）均实测 46 PASS。
+
 ## 首个 GitHub Release（v1.61）
 
 - 标签：`v1.61`，页面：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases/tag/v1.61>

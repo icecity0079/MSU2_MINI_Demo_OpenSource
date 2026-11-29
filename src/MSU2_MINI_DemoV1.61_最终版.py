@@ -16,6 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
+修复批次 : V1.62（间歇性抗遮挡/歌词黑屏 + 刷新枚举失效根治；源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -1055,11 +1056,20 @@ def enumerate_windows(include_hidden=True):
       3) 隐藏窗（工具窗|分层窗|无标题窗）：include_hidden=True 时加入，
          宽>=40 且 高>=20；标题用「进程名·类名」兜底，加 【透明窗】/【工具窗】
          前缀 + hwnd 尾号区分；label 以 【 开头，供 UI 分组识别。
-      4) 同名标题去重；最多 80 个，避免下拉爆炸。
+      4) 按 hwnd 去重(非标题)；最多 80 个，避免下拉爆炸。
+    V1.62: 旧版按标题去重会丢掉同名的不同窗口(多个资源管理器/Chrome 窗口)；
+           且 callback 异常静默 pass、整体异常返回空列表，导致用户点"刷新"
+           有时拿不到桌面窗体列表。现改为按 hwnd 去重、跳过原因统计、异常
+           时保留上次成功枚举结果。
     非 Windows 平台返回空列表。
     """
     if sys.platform != 'win32':
         return []
+    skipped = {}                      # V1.62: 跳过原因统计，替代静默 pass
+
+    def _skip(reason):
+        skipped[reason] = skipped.get(reason, 0) + 1
+
     try:
         import ctypes
         from ctypes import wintypes
@@ -1071,19 +1081,24 @@ def enumerate_windows(include_hidden=True):
         def _cb(hwnd, _lparam):
             try:
                 if not user32.IsWindowVisible(hwnd):
+                    _skip('不可见')
                     return True
                 cls = _win_class_name(hwnd)
                 if cls in _SYS_WINDOW_CLASSES:
+                    _skip('系统壳类')
                     return True
                 pid = wintypes.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 if pid.value == self_pid:
+                    _skip('自身进程')
                     return True
                 r = wintypes.RECT()
                 if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    _skip('矩形读取失败')
                     return True
                 w, h = r.right - r.left, r.bottom - r.top
                 if w <= 0 or h <= 0:
+                    _skip('零尺寸')
                     return True
 
                 n = user32.GetWindowTextLengthW(hwnd)
@@ -1100,8 +1115,10 @@ def enumerate_windows(include_hidden=True):
 
                 if is_hidden:
                     if not include_hidden:
+                        _skip('隐藏窗未纳入')
                         return True
                     if w < 40 or h < 20:      # 隐藏窗放宽下限，仍滤掉 1px 占位窗
+                        _skip('隐藏窗过小')
                         return True
                     pn = _win_process_name(hwnd)
                     parts = [p for p in (pn, cls) if p]
@@ -1112,26 +1129,36 @@ def enumerate_windows(include_hidden=True):
                     found.append((int(hwnd), label))
                 else:
                     if title == 'Program Manager' or w < 120 or h < 80:
+                        _skip('普通窗过小/桌面')
                         return True
                     found.append((int(hwnd), title))
-            except Exception:
-                pass
+            except Exception as e:
+                _skip('回调异常:%s' % type(e).__name__)
             return True
 
         user32.EnumWindows(proc_type(_cb), 0)
     except Exception as e:
-        print(f'枚举应用窗体失败: {e}')
-        return []
+        _last = getattr(enumerate_windows, '_last', [])
+        print(f'枚举应用窗体失败: {e}（保留上次 {len(_last)} 项）')
+        return list(_last)
+
+    if skipped:
+        print(f'窗体枚举跳过统计: {skipped}')
 
     seen, out = set(), []
     for hwnd, title in found:
-        if title in seen:
+        # V1.62: 按 hwnd 去重。旧版按标题去重，同名不同窗口只留第一个，
+        # 用户刷新后在下拉里找不到刚打开的窗口。
+        if hwnd in seen:
+            _skip('同hwnd重复')
             continue
-        seen.add(title)
+        seen.add(hwnd)
         out.append((hwnd, title))
         if len(out) >= 80:
             break
-    return out
+    if out:
+        enumerate_windows._last = list(out)
+    return list(out) if out else list(getattr(enumerate_windows, '_last', []))
 
 
 def enumerate_capture_sources(mss_module=None, include_hidden=True):
@@ -1191,6 +1218,10 @@ def bring_window_to_front(hwnd):
 # 且不需要置前、不抢焦点。依赖 windows-capture 2.0.1（Rust 绑定，约 534KB），
 # 要求 Win10 1903+ / Win11。Wine 环境无 WGC API，无法在沙箱运行，需真机验证。
 _WGC_LOCK = threading.Lock()
+# V1.62: 首帧宽限期 1.5s → 3.0s。真机上部分窗口(尤其 eslyric 分层歌词窗)
+# 的 WGC 会话初始化要 2s 以上，旧 1.5s 一到就判失败并永久拉黑，表现为
+# "抗遮挡/歌词黑底有时不生效"。延长宽限期 + 退避重试双管齐下。
+_WGC_FIRST_FRAME_GRACE = 3.0
 _WGC_STATE = {
     'ctrl': None,            # CaptureControl
     'hwnd': 0,
@@ -1199,8 +1230,37 @@ _WGC_STATE = {
     'ts': 0.0,               # 最新帧时间
     'start_ts': 0.0,
     'error': '',
-    'fail_hwnds': set(),     # 启动失败/超时的 hwnd，避免反复重试
+    # fail_hwnds 保留为"曾失败过"的历史集合(兼容历史回归)，
+    # 但能否重试由 fail_until 决定——不再永久拉黑。
+    'fail_hwnds': set(),
+    'fail_until': {},        # hwnd -> 允许再次启动 WGC 的时间戳
+    'fail_count': {},        # hwnd -> 连续失败次数(指数退避)
 }
+
+
+def _wgc_mark_fail(hwnd):
+    """V1.62: 记录一次 WGC 失败，返回带指数退避的下次可重试时间戳。
+
+    退避序列 1.5s / 3s / 6s / 12s / 24s / 30s 封顶。
+    与旧 fail_hwnds 永久黑名单的本质区别：退避期满后会自动重新尝试，
+    偶发的一次启动失败不再让该窗口永远失去抗遮挡能力。
+    """
+    with _WGC_LOCK:
+        n = int(_WGC_STATE.get('fail_count', {}).get(hwnd, 0)) + 1
+        _WGC_STATE.setdefault('fail_count', {})[hwnd] = n
+        _WGC_STATE.setdefault('fail_hwnds', set()).add(hwnd)
+        delay = min(30.0, 1.5 * (2 ** min(n - 1, 4)))
+        until = time.time() + delay
+        _WGC_STATE.setdefault('fail_until', {})[hwnd] = until
+    return until
+
+
+def _wgc_clear_fail(hwnd):
+    """V1.62: WGC 成功拿到首帧后清除退避记录（失败计数归零）。"""
+    with _WGC_LOCK:
+        _WGC_STATE.get('fail_until', {}).pop(hwnd, None)
+        _WGC_STATE.get('fail_count', {}).pop(hwnd, None)
+        _WGC_STATE.get('fail_hwnds', set()).discard(hwnd)
 
 
 def wgc_stop():
@@ -1257,6 +1317,8 @@ def wgc_start(hwnd):
             _WGC_STATE['start_ts'] = time.time()
             _WGC_STATE['ts'] = 0.0
             _WGC_STATE['error'] = ''
+        # V1.62: 会话已成功建立，清除该窗口的历史退避/失败记录
+        _wgc_clear_fail(hwnd)
         print(f'WGC 抗遮挡已启动: hwnd={hwnd}')
         return True
     except Exception as e:
@@ -1349,6 +1411,19 @@ def compose_lyrics_black(frame):
         return None
 
 
+def lyrics_fallback_frame(last, black):
+    """V1.62 歌词帧兜底：优先复用上一帧，消除 WGC 首帧窗口期闪黑。
+
+    WGC 会话从启动到首帧有 1~3s 空窗，PrintWindow 对分层透明窗又常返回
+    全黑。旧版此间隙直接返回黑帧，用户看到"歌词黑屏有时不能防遮盖"。
+    有上一帧就复用（内容滞后一帧，视觉上远好过闪黑）；完全没帧才黑底。
+    返回 (frame, tag)。
+    """
+    if last is not None:
+        return last, 'lyrics-保留上一帧'
+    return black, 'lyrics-黑帧(WGC/PW均无帧)'
+
+
 def wgc_ensure(hwnd):
     """确保 WGC 正在抓该 hwnd。返回 'ready' | 'pending' | 'failed'。
 
@@ -1359,8 +1434,14 @@ def wgc_ensure(hwnd):
       WGC 持续推帧就"好使"，静止就失效，这正是用户看到的时好时坏。
       新版改为：会话存活且曾收到过帧 → 始终 'ready'；过期与否由取帧函数
       wgc_get_frame(max_age) / wgc_get_frame_bgra(max_age) 自行判断，静止
-      只复用最后一帧，绝不拉黑、绝不销毁会话。只有"启动后 1.5s 内从未收到
-      任何首帧"或启动异常才判为真失败。
+      只复用最后一帧，绝不拉黑、绝不销毁会话。
+
+    V1.62 间歇失效二次修复（用户反馈"抗遮挡/歌词黑屏有时不能防遮盖"）：
+      1) fail_hwnds 永久黑名单 → fail_until 指数退避，偶发一次启动失败
+         不再让该窗口永远失去抗遮挡能力；
+      2) 首帧宽限期 1.5s → 3.0s，兼容真机上慢初始化的分层歌词窗；
+      3) 退避期内直接 failed 而不调用 wgc_start，避免会话被反复 stop/start
+         打断（多个窗口快速切换时互相踩踏）。
     """
     if sys.platform != 'win32':
         return 'failed'
@@ -1370,25 +1451,25 @@ def wgc_ensure(hwnd):
         frm = _WGC_STATE['frame']
         ts = _WGC_STATE['ts']
         start_ts = _WGC_STATE['start_ts']
-        failed = hwnd in _WGC_STATE['fail_hwnds']
+        fail_until = float(_WGC_STATE.get('fail_until', {}).get(hwnd, 0.0))
     if cur == hwnd and ctrl is not None:
         # 会话存活且曾收到过帧：一律 ready，过期由取帧函数按 max_age 判断。
         # 歌词静止时不推帧是正常行为，不能当作失败（这正是旧版 bug）。
         if frm is not None and ts > 0:
+            _wgc_clear_fail(hwnd)     # V1.62: 会话恢复，取消退避
             return 'ready'
-        # 从未收到首帧：给 1.5s 启动宽限期
-        if time.time() - start_ts < 1.5:
+        # 从未收到首帧：给宽限期（V1.62: 1.5s → 3.0s）
+        if time.time() - start_ts < _WGC_FIRST_FRAME_GRACE:
             return 'pending'      # 等 WGC 首帧，调用方跳过该帧
-        # 启动 1.5s 仍无任何帧 = 真正失败
-        with _WGC_LOCK:
-            _WGC_STATE['fail_hwnds'].add(hwnd)
+        # 宽限期内始终无任何帧 = 真正失败，指数退避后允许重试
+        _wgc_mark_fail(hwnd)
         wgc_stop()
         return 'failed'
-    if failed:
+    # V1.62: 退避期内不重复启动，避免会话被反复 wgc_stop() 打断
+    if time.time() < fail_until:
         return 'failed'
     if not wgc_start(hwnd):
-        with _WGC_LOCK:
-            _WGC_STATE['fail_hwnds'].add(hwnd)
+        _wgc_mark_fail(hwnd)
         return 'failed'
     return 'pending'
 
@@ -1788,14 +1869,16 @@ class DisplayCapture:
                     if bgra is not None:
                         composed = compose_lyrics_black(bgra)
                         if composed is not None:
+                            self._last_lyrics_frame = sanitize_lyrics_frame(composed)
                             self._diag_capture(hwnd, 'lyrics-WGC-BGRA')
-                            return sanitize_lyrics_frame(composed)
+                            return self._last_lyrics_frame
                     frm = wgc_get_frame(max_age=6.0, allow_stale=True)
                     if frm is not None:
                         composed = compose_lyrics_black(frm)
                         if composed is not None:
+                            self._last_lyrics_frame = sanitize_lyrics_frame(composed)
                             self._diag_capture(hwnd, 'lyrics-WGC-RGB')
-                            return sanitize_lyrics_frame(composed)
+                            return self._last_lyrics_frame
                 # 2) PrintWindow：节流重试，不永久拉黑
                 now = time.time()
                 if now - self.__dict__.get('_lyrics_pw_ts', 0.0) >= 0.5:
@@ -1804,9 +1887,15 @@ class DisplayCapture:
                     if frm is not None and not _is_blank(frm):
                         composed = compose_lyrics_black(frm)
                         if composed is not None:
+                            self._last_lyrics_frame = sanitize_lyrics_frame(composed)
                             self._diag_capture(hwnd, 'lyrics-PrintWindow')
-                            return sanitize_lyrics_frame(composed)
-                # 3) 都拿不到：稳定黑底
+                            return self._last_lyrics_frame
+                # 3) 都拿不到：V1.62 先复用上一帧，绝不闪黑；完全没有才黑底
+                fb, fb_tag = lyrics_fallback_frame(
+                    self.__dict__.get('_last_lyrics_frame'), None)
+                if fb is not None:
+                    self._diag_capture(hwnd, fb_tag)
+                    return fb
                 self._diag_capture(hwnd, 'lyrics-黑帧(WGC/PW均无帧)')
                 return self._black_frame()
 
@@ -4357,6 +4446,15 @@ def UI_Page():
                 return
             set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
             print(f'投屏源切换为 {_labels[sel]}')
+            # V1.62: 主动预热 WGC——会话启动到首帧需 1~3s，若等采集线程首次
+            # grab_window 才启动，切换后头几秒走 PrintWindow/矩形抓屏(被遮就黑)。
+            if s['kind'] == 'window':
+                try:
+                    if display_capture is not None:
+                        display_capture.__dict__.pop('_last_lyrics_frame', None)
+                    wgc_ensure(s['hwnd'])
+                except Exception as e:
+                    print(f'WGC 预热失败(仍按回退链抓屏): {e}')
             if s['kind'] == 'window':
                 # V1.61: 窗体投屏自动开启抗遮挡(WGC)，被遮盖也能继续显示。
                 if not get_anti_occlusion():
@@ -4383,37 +4481,70 @@ def UI_Page():
             else:
                 # 切回显示器：WGC 只对窗体有用，主动释放会话；歌词黑底只用于窗体
                 wgc_stop()
+                if display_capture is not None:
+                    display_capture.__dict__.pop('_last_lyrics_frame', None)
                 if get_lyrics_black():
                     _LYRICS_VAR.set(0)
                     set_lyrics_black(False)
 
-    def _on_refresh():
+    def _on_refresh(_retry=False):
+        """V1.62 刷新间歇失效修复：拆分异常域 + 空结果延迟重试。
+
+        旧版把 display_capture.refresh()、显示器枚举、窗体枚举全塞进一个
+        try，任一环节抛异常就整体失败，下拉列表不变/为空。且刷新恰逢窗口
+        正在创建或销毁时 EnumWindows 会漏项。改为：
+          1) 采集句柄刷新失败不阻断窗体枚举；
+          2) 枚举异常时保留上次成功列表，不清空；
+          3) 一个窗口都没枚举到时 200ms 后自动重试一次。
+        """
         nonlocal _sources, _labels
         old = get_capture_source()
         try:
             if display_capture is not None:
                 display_capture.refresh()
-            _sources = enumerate_capture_sources(
-                display_capture._mss_mod if display_capture else None)
-            _labels = [lab for _, lab in _sources]
-            _SOURCE_COMBO['values'] = _labels
-            # 保留原选择：kind + hwnd/index 精确匹配
-            keep = next((i for i, (s, _) in enumerate(_sources)
-                         if s and s['kind'] == old['kind'] and
-                         ((s['kind'] == 'window' and s['hwnd'] == old['hwnd']) or
-                          (s['kind'] == 'monitor' and s['index'] == old['index']))), -1)
-            if keep < 0:
-                # 原目标已消失：回退到主屏
-                keep = next((i for i, (s, _) in enumerate(_sources)
-                             if s and s['kind'] == 'monitor' and s['index'] == 1),
-                            next((i for i, (s, _) in enumerate(_sources) if s), 0))
-            s = _sources[keep][0]
-            _SOURCE_COMBO.current(keep)
-            set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
-            _nwin = sum(1 for s, _ in _sources if s and s['kind'] == 'window')
-            print(f'投屏来源已刷新：显示器 + {_nwin} 个应用窗体')
         except Exception as e:
-            print(f'刷新投屏来源失败: {e}')
+            print(f'采集句柄刷新失败(不阻断窗体枚举): {e}')
+        try:
+            _mss_mod = display_capture._mss_mod if display_capture else None
+        except Exception:
+            _mss_mod = None
+        try:
+            new_sources = enumerate_capture_sources(_mss_mod)
+        except Exception as e:
+            print(f'投屏来源枚举失败: {e}')
+            new_sources = []
+        if not new_sources:
+            if _sources:
+                print('枚举结果为空，保留上次来源列表')
+                new_sources = _sources
+            else:
+                new_sources = [(
+                    {'kind': 'monitor', 'index': 0, 'hwnd': 0, 'title': '全部屏幕'},
+                    '全部屏幕')]
+        _sources = new_sources
+        _labels = [lab for _, lab in _sources]
+        _SOURCE_COMBO['values'] = _labels
+        # 保留原选择：kind + hwnd/index 精确匹配
+        keep = next((i for i, (s, _) in enumerate(_sources)
+                     if s and s['kind'] == old['kind'] and
+                     ((s['kind'] == 'window' and s['hwnd'] == old['hwnd']) or
+                      (s['kind'] == 'monitor' and s['index'] == old['index']))), -1)
+        if keep < 0:
+            # 原目标已消失：回退到主屏
+            keep = next((i for i, (s, _) in enumerate(_sources)
+                         if s and s['kind'] == 'monitor' and s['index'] == 1),
+                        next((i for i, (s, _) in enumerate(_sources) if s), 0))
+        s = _sources[keep][0]
+        _SOURCE_COMBO.current(keep)
+        set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
+        _nwin = sum(1 for s, _ in _sources if s and s['kind'] == 'window')
+        print(f'投屏来源已刷新：显示器 + {_nwin} 个应用窗体')
+        if _nwin == 0 and not _retry:
+            print('本次未枚举到任何窗体，200ms 后自动重试一次')
+            try:
+                root.after(200, lambda: _on_refresh(True))
+            except Exception:
+                pass
 
     _SOURCE_COMBO.bind('<<ComboboxSelected>>', _on_source_select)
     _init_idx = next((i for i, (s, _) in enumerate(_sources)

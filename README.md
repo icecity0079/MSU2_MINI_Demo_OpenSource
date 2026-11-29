@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://www.microsoft.com/)
-[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.61-orange.svg)](CHANGELOG.md)
+[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.62-orange.svg)](CHANGELOG.md)
 
 ---
 
@@ -13,13 +13,13 @@
 
 本项目是 **MSU2 系列可编程 USB 屏幕**上位机程序 `MSU2_MINI_DemoV1.6.exe` 的**逆向分析与功能重建成果**。
 
-起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **61 个版本**（V1.6 → V1.61）。
+起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **61 个版本 + V1.62 稳定性修复批次**（V1.6 → V1.61r2）。
 
 项目不是"照搬源码"，而是**功能等价重建 + 自主功能扩展**：
 
 - 协议层：等价还原串口帧格式、设备发现、MSN 元数据读取、Flash 烧写流程。
 - 应用层：从零设计 PC 投屏、PC 状态监控、底图设计器、电子时钟、窗体投屏与抗遮挡。
-- 工程层：自动版本构建、40 项回归验证、Wine/PyInstaller 交叉打包。
+- 工程层：自动版本构建、46 项行为级回归验证、Wine/PyInstaller 交叉打包。
 
 **完善者**：[icecity0079](https://github.com/icecity0079) · 开源地址：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource>
 
@@ -110,9 +110,10 @@
 | 屏幕外捕获 | V1.53~V1.54 | stale 复用+超界检测；V1.54 真机日志推翻 WGC 假设，改为超界时 PrintWindow 优先 |
 | 电子计时 | V1.55 | 新增状态6：正计时/倒计时/暂停/重置，黑底秒级显示+3色可调+非计时态只读 |
 | 托盘与退出 | V1.56~V1.61 | 界面列对齐、隐藏到托盘、二次确认；V1.57 防呆+时间选择器放宽；V1.58 CreateWindowExW(12参)；V1.59 托盘用任务栏exe图标+「关于」菜单+配置行宽度适配；V1.60 托盘菜单改tkinter原生菜单(中文根治)；V1.61 投屏来源下拉展开高度翻倍+「关于」标注完善者与开源地址 |
-| 投屏来源下拉 | V1.61 | popdown listbox 由默认 10 行改为 20 行，窗体多时无需反复滚动 |
+| 投屏来源下拉 | V1.61 | popdown listbox 由默认 10 行改为 20 行；展开宽度 3 倍（150→450px）显示完整标题 |
+| 稳定性修复 | V1.62 | 抗遮挡/歌词黑底间歇失效根治（WGC 退避 + 首帧闪黑消除）；刷新枚举按 hwnd 去重 + 异常兜底 + 200ms 重试 |
 
-**61 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.61 的 36 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
+**61 个版本 + V1.62 修复批次**全部保留源码与 exe：`src/` 存放 V1.26~V1.61 的 36 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
 
 ---
 
@@ -139,7 +140,7 @@ cd tests
 python 最终版验证测试.py
 ```
 
-当前共 **40 项测试（F1~F40）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡、WGC 状态机、托盘菜单与下拉高度。
+当前共 **46 项测试（F1~F46）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡、WGC 状态机、托盘菜单、下拉高度/宽度，以及 V1.62 的 WGC 退避恢复、歌词首帧兜底、窗体 hwnd 去重与刷新异常域。
 
 ### 4.4 自动构建新版本
 
@@ -172,7 +173,7 @@ MSU2_MINI_Demo_OpenSource/
 ├── releases/
 │   └── MSU2_MINI_DemoV1.26~V1.61_最终版.exe # 36 份 exe
 ├── tests/
-│   └── 最终版验证测试.py          # F1~F40 回归验证
+│   └── 最终版验证测试.py          # F1~F46 回归验证
 ├── tools/
 │   └── build_auto_version.py      # 自动版本构建
 └── assets/
@@ -212,7 +213,7 @@ MSU2_MINI_Demo_OpenSource/
 
 ## 七、验证体系
 
-`tests/最终版验证测试.py` 的 40 项测试：
+`tests/最终版验证测试.py` 的 46 项测试（F43~F46 为 V1.62 行为级回归）：
 
 | 编号 | 覆盖内容 |
 |---|---|
@@ -254,8 +255,8 @@ MSU2_MINI_Demo_OpenSource/
 - **原始程序与官方文档**：版权归原权利方所有，仅作逆向学习与对照存档。
 - **技术参考**：官方《使用及开发指南-MSU2系列可编程USB屏幕》。
 - **逆向方法论**：借鉴 [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) 的证据化分析思路。
-- **完善者**：[icecity0079](https://github.com/icecity0079)，负责 V1.61 的下拉高度扩展、开源发布与「关于」信息完善。
+- **完善者**：[icecity0079](https://github.com/icecity0079)，负责 V1.61 的下拉高度/宽度扩展、开源发布与「关于」信息完善，以及 V1.62 抗遮挡与刷新枚举的稳定性根治。
 
 ---
 
-> **最后更新**：V1.61 · 2026-11-29
+> **最后更新**：V1.62 稳定性修复批次（源码文件名 V1.61）· 2026-11-29

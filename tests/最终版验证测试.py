@@ -495,14 +495,17 @@ try:
     ast.fix_missing_locations(_f21_all)
     exec(compile(_f21_all, '<f21-enum>', 'exec'), ns)
     # V1.47: include_hidden=False 保持旧契约(过滤无标题/小窗)；隐藏窗由 F25 覆盖
+    # V1.62: 去重键 title → hwnd；16 与 11 同名但是不同窗口，必须同时保留。
     _wins = ns['enumerate_windows'](include_hidden=False)
-    f21_enum_ok = (_wins == [(11, 'Chrome 浏览器'), (17, '微信')])
+    f21_enum_ok = (_wins == [(11, 'Chrome 浏览器'), (16, 'Chrome 浏览器'),
+                             (17, '微信')])
     _sources = ns['enumerate_capture_sources'](_MSSMod(), include_hidden=False)
     f21_sources_ok = (
-        len(_sources) == 6 and
+        len(_sources) == 7 and
         all(s['kind'] == 'monitor' for s, _ in _sources[:3]) and
         _sources[3][0] is None and '应用窗体' in _sources[3][1] and
-        _sources[4][0]['kind'] == 'window' and _sources[4][0]['hwnd'] == 11
+        _sources[4][0]['kind'] == 'window' and _sources[4][0]['hwnd'] == 11 and
+        _sources[6][0]['hwnd'] == 17
     )
 
     # 抓窗分支：按窗口矩形抓屏 + 失效返回 None
@@ -676,7 +679,9 @@ f23_static = (
     'start_free_threaded()' in src and            # 后台线程，不阻塞采集
     "if wgc_ensure(hwnd) == 'ready':" in src and  # grab_window 优先 WGC
     'wgc_get_frame(' in src and                   # V1.53 带 max_age/allow_stale 参数
-    '_WGC_STATE[\'fail_hwnds\']' in src and        # 失败 hwnd 缓存
+    'fail_hwnds' in src and                        # 失败 hwnd 记录(V1.62 保留兼容)
+    'fail_until' in src and                        # V1.62: 指数退避替代永久黑名单
+    '_WGC_FIRST_FRAME_GRACE' in src and            # V1.62: 首帧宽限期 3.0s
     '释放 WGC 捕获会话' in src                     # 关闭窗口时清理
 )
 
@@ -716,10 +721,14 @@ try:
     ns = {'sys': sys, 'np': np, 'time': _time,
           'threading': __import__('threading'), 'print': print}
     ns['_WGC_LOCK'] = __import__('threading').Lock()
+    # V1.62: 注入退避状态与新辅助函数（永久黑名单 → 指数退避）
     ns['_WGC_STATE'] = {'ctrl': None, 'hwnd': 0, 'frame': None, 'ts': 0.0,
-                        'start_ts': 0.0, 'error': '', 'fail_hwnds': set()}
+                        'start_ts': 0.0, 'error': '', 'fail_hwnds': set(),
+                        'fail_until': {}, 'fail_count': {}}
+    ns['_WGC_FIRST_FRAME_GRACE'] = 3.0
     wm = ast.Module(body=[_f21_node(n) for n in
-                          ('wgc_stop', 'wgc_start', 'wgc_get_frame', 'wgc_ensure')],
+                          ('wgc_stop', 'wgc_start', '_wgc_mark_fail',
+                           '_wgc_clear_fail', 'wgc_get_frame', 'wgc_ensure')],
                     type_ignores=[])
     ast.fix_missing_locations(wm)
     exec(compile(wm, '<f23-wgc>', 'exec'), ns)
@@ -734,7 +743,7 @@ try:
                 frm[1, 1].tolist() == [255, 255, 255])
     # 超时 → failed 并缓存
     ns['_WGC_STATE']['ts'] = 0.0
-    ns['_WGC_STATE']['start_ts'] = _time.time() - 2.0
+    ns['_WGC_STATE']['start_ts'] = _time.time() - 4.0   # V1.62: 宽限期 3.0s
     st_timeout = ns['wgc_ensure'](11)
     st_cached = ns['wgc_ensure'](11)
     n_made = len(_FakeWC.made)
@@ -999,7 +1008,7 @@ f28_static = (
     'def resize_lyrics_by_height(' in src and
     'def sanitize_lyrics_frame(' in src and
     'small = resize_lyrics_by_height(frm, 160, 80' in src and
-    'return sanitize_lyrics_frame(composed)' in src and
+    'sanitize_lyrics_frame(composed)' in src and
     '不置前、不抢焦点' in src
 )
 # 源码里不应再有"选中置前"或"每帧置前"调用（仅函数定义保留）
@@ -1883,6 +1892,329 @@ f42_static = (
 )
 report('F42 V1.61：完善者身份+GitHub仓库/Release地址写入代码与关于',
        f42_static, f'静态={f42_static}')
+
+# ---------- F43 V1.62：WGC 失败改指数退避，可自动恢复 ----------
+# 用户反馈"抗遮挡有时不能防遮盖"：旧版 fail_hwnds 永久黑名单，偶发一次
+# 启动失败就让该窗口永远失去 WGC。新版退避到期后自动重试。
+f43_static = (
+    '_WGC_FIRST_FRAME_GRACE = 3.0' in src and
+    'def _wgc_mark_fail(hwnd):' in src and
+    'def _wgc_clear_fail(hwnd):' in src and
+    'min(30.0, 1.5 * (2 ** min(n - 1, 4)))' in src and
+    'if time.time() < fail_until:' in src and
+    '_wgc_clear_fail(hwnd)' in src
+)
+f43_behavior = False
+try:
+    _spec43 = importlib.util.spec_from_file_location('msu262a', str(FINAL))
+    _m43 = importlib.util.module_from_spec(_spec43)
+    _argv43 = sys.argv
+    sys.argv = [str(FINAL)]
+    _spec43.loader.exec_module(_m43)
+    sys.argv = _argv43
+
+    _m43._WGC_STATE['fail_hwnds'] = set()
+    _m43._WGC_STATE['fail_until'] = {}
+    _m43._WGC_STATE['fail_count'] = {}
+    _u1_43 = _m43._wgc_mark_fail(123)
+    _d1_43 = _u1_43 - _m43.time.time()
+    _u2_43 = _m43._wgc_mark_fail(123)
+    _d2_43 = _u2_43 - _m43.time.time()
+    ok_backoff = (1.4 <= _d1_43 <= 1.6 and 2.9 <= _d2_43 <= 3.1 and
+                  _m43._WGC_STATE['fail_count'][123] == 2)
+    _m43._wgc_clear_fail(123)
+    ok_clear = (123 not in _m43._WGC_STATE['fail_hwnds'] and
+                123 not in _m43._WGC_STATE['fail_until'] and
+                123 not in _m43._WGC_STATE['fail_count'])
+
+    _saved_pl43 = _m43.sys.platform
+    _saved_start43 = _m43.wgc_start
+    _m43.sys.platform = 'win32'
+    _starts43 = []
+
+    def _fake_start43(h):
+        _starts43.append(h)
+        with _m43._WGC_LOCK:
+            _m43._WGC_STATE['ctrl'] = object()
+            _m43._WGC_STATE['hwnd'] = h
+            _m43._WGC_STATE['start_ts'] = _m43.time.time()
+            _m43._WGC_STATE['ts'] = 0.0
+        return True
+
+    _m43.wgc_start = _fake_start43
+    try:
+        with _m43._WGC_LOCK:
+            _m43._WGC_STATE['ctrl'] = None
+            _m43._WGC_STATE['hwnd'] = 0
+            _m43._WGC_STATE['frame'] = None
+            _m43._WGC_STATE['ts'] = 0.0
+            _m43._WGC_STATE['fail_until'][123] = _m43.time.time() + 1.5
+        st_backoff = _m43.wgc_ensure(123)
+        no_restart = (st_backoff == 'failed' and not _starts43)
+        with _m43._WGC_LOCK:
+            _m43._WGC_STATE['fail_until'][123] = _m43.time.time() - 0.5
+        st_retry = _m43.wgc_ensure(123)
+        ok_retry = (st_retry == 'pending' and _starts43 == [123])
+    finally:
+        _m43.wgc_start = _saved_start43
+        _m43.sys.platform = _saved_pl43
+        with _m43._WGC_LOCK:
+            _m43._WGC_STATE['ctrl'] = None
+            _m43._WGC_STATE['hwnd'] = 0
+            _m43._WGC_STATE['frame'] = None
+            _m43._WGC_STATE['ts'] = 0.0
+    f43_behavior = ok_backoff and ok_clear and no_restart and ok_retry
+except Exception as _e:
+    print('  F43 行为异常: %s' % _e)
+report('F43 V1.62：WGC失败指数退避可自动恢复(取消永久拉黑)',
+       f43_static and f43_behavior,
+       f'静态={f43_static} 行为={f43_behavior}')
+
+# ---------- F44 V1.62：歌词 WGC 首帧空窗复用上一帧 ----------
+f44_static = (
+    'def lyrics_fallback_frame(last, black):' in src and
+    "return last, 'lyrics-保留上一帧'" in src and
+    "self.__dict__.get('_last_lyrics_frame')" in src and
+    'self._last_lyrics_frame = sanitize_lyrics_frame(composed)' in src and
+    'fb, fb_tag = lyrics_fallback_frame(' in src
+)
+f44_behavior = False
+try:
+    _last44 = np.full((80, 160, 3), 77, dtype=np.uint8)
+    _black44 = np.zeros((80, 160, 3), dtype=np.uint8)
+    _p1_44, _t1_44 = mod.lyrics_fallback_frame(_last44, _black44)
+    _p2_44, _t2_44 = mod.lyrics_fallback_frame(None, _black44)
+    ok_pure = (_p1_44 is _last44 and _t1_44 == 'lyrics-保留上一帧' and
+               _p2_44 is _black44 and '黑帧' in _t2_44)
+
+    _saved_ct44 = sys.modules.get('ctypes')
+    _fake44 = types.ModuleType('ctypes')
+
+    class _U44:
+        def IsWindow(self, h): return True
+        def IsWindowVisible(self, h): return True
+        def IsIconic(self, h): return False
+
+    _fake44.windll = types.SimpleNamespace(user32=_U44())
+    sys.modules['ctypes'] = _fake44
+    _saved_pl44 = mod.sys.platform
+    _saved_ens44 = mod.wgc_ensure
+    _saved_bgra44 = mod.wgc_get_frame_bgra
+    _saved_frm44 = mod.wgc_get_frame
+    _saved_layer44 = mod._is_layered_hwnd
+    mod.sys.platform = 'win32'
+    mod.wgc_ensure = lambda h: 'failed'
+    mod.wgc_get_frame_bgra = lambda *a, **k: None
+    mod.wgc_get_frame = lambda *a, **k: None
+    mod._is_layered_hwnd = lambda h: True
+    try:
+        class _Self44:
+            pass
+
+        s44 = _Self44()
+        s44._grab_printwindow = lambda h: None
+        s44._black_frame = mod.DisplayCapture._black_frame
+        s44._diag_capture = lambda *a, **k: None
+        s44._last_lyrics_frame = _last44
+        fr_a = mod.DisplayCapture.grab_window(s44, 999, True, False)
+        ok_reuse = (fr_a is not None and int(fr_a[0, 0, 0]) == 77)
+        s44.__dict__.pop('_last_lyrics_frame', None)
+        fr_b = mod.DisplayCapture.grab_window(s44, 999, True, False)
+        ok_black = (fr_b is not None and fr_b.shape == (80, 160, 3) and
+                    int(fr_b.max()) == 0)
+    finally:
+        mod.wgc_ensure = _saved_ens44
+        mod.wgc_get_frame_bgra = _saved_bgra44
+        mod.wgc_get_frame = _saved_frm44
+        mod._is_layered_hwnd = _saved_layer44
+        mod.sys.platform = _saved_pl44
+        if _saved_ct44 is not None:
+            sys.modules['ctypes'] = _saved_ct44
+        else:
+            sys.modules.pop('ctypes', None)
+    f44_behavior = ok_pure and ok_reuse and ok_black
+except Exception as _e:
+    print('  F44 行为异常: %s' % _e)
+report('F44 V1.62：歌词首帧空窗复用上一帧(不再闪黑底)',
+       f44_static and f44_behavior,
+       f'静态={f44_static} 行为={f44_behavior}')
+
+# ---------- F45 V1.62：窗体枚举按 hwnd 去重 + 异常保留上次 ----------
+f45_static = (
+    'if hwnd in seen:' in src and
+    'enumerate_windows._last' in src and
+    '窗体枚举跳过统计' in src and
+    "'回调异常:%s'" in src
+)
+f45_behavior = False
+try:
+    _wins45 = {
+        51: {'title': '同名窗口', 'cls': 'Normal', 'ex': 0,
+             'rect': (0, 0, 300, 200), 'pid': 12345},
+        52: {'title': '同名窗口', 'cls': 'Normal', 'ex': 0,
+             'rect': (0, 0, 300, 200), 'pid': 12345},
+    }
+
+    class _BUF45:
+        def __init__(self, n): self.value = ''
+
+    class _DWORD45:
+        def __init__(self): self.value = 0
+
+    class _RECT45:
+        def __init__(self): self.left = self.top = self.right = self.bottom = 0
+
+    class _U45:
+        def IsWindowVisible(self, h): return True
+        def GetWindowTextLengthW(self, h): return len(_wins45[h]['title'])
+        def GetWindowTextW(self, h, b, n): b.value = _wins45[h]['title']
+        def GetWindowThreadProcessId(self, h, p): p.value = _wins45[h]['pid']
+        def GetWindowRect(self, h, r):
+            l, t, rr, b = _wins45[h]['rect']
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return True
+        def GetClassNameW(self, h, b, n): b.value = _wins45[h]['cls']
+        def EnumWindows(self, cb, lp):
+            for h in _wins45:
+                cb(h, lp)
+
+    class _Attr45:
+        def __init__(self, fn): self.fn = fn
+        def __call__(self, *a): return self.fn(*a)
+
+    _u45 = _U45()
+    _u45.GetWindowLongPtrW = _Attr45(lambda h, i: _wins45[h]['ex'])
+    _u45.GetWindowLongW = _Attr45(lambda h, i: _wins45[h]['ex'])
+    _fake45 = types.ModuleType('ctypes')
+    _fake45.windll = types.SimpleNamespace(user32=_u45)
+    _fake45.WINFUNCTYPE = lambda *a: (lambda f: f)
+    _fake45.create_unicode_buffer = _BUF45
+    _fake45.byref = lambda x: x
+    _fake45.c_void_p = type('c_void_p', (), {})
+    _fake45.sizeof = lambda t: 8 if t is _fake45.c_void_p else 4
+    _fake45.c_longlong = int
+    _fake45.c_int = int
+    _wt45 = types.ModuleType('ctypes.wintypes')
+    _wt45.BOOL, _wt45.HWND, _wt45.LPARAM = bool, int, int
+    _wt45.DWORD, _wt45.RECT, _wt45.LONG = _DWORD45, _RECT45, int
+    _fake45.wintypes = _wt45
+    _saved_ct45 = sys.modules.get('ctypes')
+    _saved_pl45 = sys.platform
+    sys.modules['ctypes'] = _fake45
+    sys.platform = 'win32'
+    try:
+        _consts45 = [n for n in tree.body if isinstance(n, ast.Assign) and
+                     any(isinstance(t, ast.Name) and t.id in
+                         ('WS_EX_LAYERED', 'WS_EX_TOOLWINDOW', 'WS_EX_NOACTIVATE',
+                          'GWL_EXSTYLE', '_SYS_WINDOW_CLASSES')
+                         for t in n.targets)]
+        _fns45 = [_f21_node(n) for n in
+                  ('_win_exstyle', '_win_class_name', '_win_process_name',
+                   'enumerate_windows')]
+        _m45 = ast.Module(body=_consts45 + _fns45, type_ignores=[])
+        ast.fix_missing_locations(_m45)
+        _ns45 = {'sys': sys, 'os': _os, 'print': lambda *a, **k: None,
+                 'time': _time, 'np': np}
+        exec(compile(_m45, '<f45-enum>', 'exec'), _ns45)
+        _wins45_out = _ns45['enumerate_windows'](include_hidden=False)
+        ok_dedup = [h for h, _ in _wins45_out] == [51, 52]
+
+        def _boom45(cb, lp):
+            raise RuntimeError('mock enum boom')
+
+        _u45.EnumWindows = _boom45
+        _wins45_keep = _ns45['enumerate_windows'](include_hidden=False)
+        ok_keep = _wins45_keep == _wins45_out
+    finally:
+        sys.platform = _saved_pl45
+        if _saved_ct45 is not None:
+            sys.modules['ctypes'] = _saved_ct45
+        else:
+            sys.modules.pop('ctypes', None)
+    f45_behavior = ok_dedup and ok_keep
+except Exception as _e:
+    print('  F45 行为异常: %s' % _e)
+report('F45 V1.62：窗体按hwnd去重(同名不丢)+枚举异常保留上次',
+       f45_static and f45_behavior,
+       f'静态={f45_static} 行为={f45_behavior}')
+
+# ---------- F46 V1.62：刷新拆分异常域 + 空列表 200ms 重试 ----------
+f46_static = (
+    'def _on_refresh(_retry=False):' in src and
+    '采集句柄刷新失败(不阻断窗体枚举)' in src and
+    '投屏来源枚举失败' in src and
+    '枚举结果为空，保留上次来源列表' in src and
+    'root.after(200, lambda: _on_refresh(True))' in src and
+    "wgc_ensure(s['hwnd'])" in src and
+    "display_capture.__dict__.pop('_last_lyrics_frame', None)" in src
+)
+f46_behavior = False
+try:
+    _node46 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and n.name == '_on_refresh')
+    _body46 = [st for st in _node46.body if not isinstance(st, ast.Nonlocal)]
+    _mod46 = ast.Module(body=_body46, type_ignores=[])
+    ast.fix_missing_locations(_mod46)
+    _code46 = compile(_mod46, '<f46-refresh>', 'exec')
+
+    class _Combo46:
+        def __init__(self): self.values = []; self.idx = None
+        def __setitem__(self, k, v): self.values = list(v)
+        def current(self, i=None):
+            if i is not None:
+                self.idx = i
+            return self.idx
+
+    class _Root46:
+        def __init__(self): self.calls = []
+        def after(self, ms, cb): self.calls.append((ms, cb))
+
+    class _DC46:
+        def __init__(self, boom): self.boom = boom; self._mss_mod = None
+        def refresh(self):
+            if self.boom:
+                raise RuntimeError('mock refresh boom')
+
+    _old46 = {'kind': 'monitor', 'index': 1, 'hwnd': 0, 'title': ''}
+    _win46 = {'kind': 'window', 'index': 0, 'hwnd': 555, 'title': '目标窗口'}
+    _prev46 = [(_old46, '显示器1')]
+
+    def _run46(_new, _boom_refresh, _boom_enum):
+        _combo, _root, _picked = _Combo46(), _Root46(), []
+        _enum_fn = ((lambda m: (_ for _ in ()).throw(RuntimeError('mock enum boom')))
+                    if _boom_enum else (lambda m: _new))
+        _ns = {
+            'print': lambda *a, **k: None,
+            'get_capture_source': lambda: dict(_old46),
+            'set_capture_source': lambda *a: _picked.append(a),
+            'enumerate_capture_sources': _enum_fn,
+            'display_capture': _DC46(_boom_refresh),
+            '_sources': list(_prev46),
+            '_labels': [t for _, t in _prev46],
+            '_SOURCE_COMBO': _combo,
+            'root': _root,
+            '_retry': False,
+        }
+        exec(_code46, _ns)
+        return _ns, _combo, _root, _picked
+
+    # 场景1：采集句柄刷新失败 + 枚举失败 → 保留旧列表且触发 200ms 重试
+    _ns1, _combo1, _root1, _picked1 = _run46([], True, True)
+    ok_keep = (_ns1['_sources'] == _prev46 and
+               _combo1.values == [t for _, t in _prev46] and
+               len(_root1.calls) == 1 and _root1.calls[0][0] == 200 and
+               bool(_picked1))
+    # 场景2：枚举正常 → 用新列表，不重试
+    _new46 = [(_old46, '显示器1'), (_win46, '窗体: 新')]
+    _ns2, _combo2, _root2, _picked2 = _run46(_new46, False, False)
+    ok_new = (_ns2['_sources'] == _new46 and not _root2.calls and
+              _combo2.values == ['显示器1', '窗体: 新'])
+    f46_behavior = ok_keep and ok_new
+except Exception as _e:
+    print('  F46 行为异常: %s' % _e)
+report('F46 V1.62：刷新异常域拆分+空列表200ms重试',
+       f46_static and f46_behavior,
+       f'静态={f46_static} 行为={f46_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

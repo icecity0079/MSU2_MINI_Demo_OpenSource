@@ -3323,3 +3323,62 @@ PlacePopdown 据此创建 450px 宽的 popdown；popdown 是独立窗口，geome
 - 回归 **42 PASS / 0 FAIL**（新增 F41 宽度 3 倍 + F42 完善者信息，含行为级 mock：断言宽度序列 `[450,150]`）。
 - exe：984 条目，tcl/tk/windows_capture/base_library 齐全，sha256 `f05d4953…4e20c27f`。
 - 交付：V1.61 源码/测试/exe 同步仓库，同版本重新编译后更新 GitHub Release v1.61 资产。
+
+---
+
+## 第七十八章 V1.62 稳定性修复：抗遮挡/歌词黑底间歇失效 + 刷新枚举失效
+
+### 78.1 问题与观察窗口
+
+用户真机反馈两条间歇性问题：
+1. "抗遮拦 和 歌词黑屏 有时不能实现 防遮盖"
+2. "有时 刷新 没法获取当前 桌面菜单列表"
+
+共同特征是**同一操作有时成功有时失败**，静态走查看不到必现路径。证据来源是用户真机行为 + 状态机反推；沙箱为 Linux/Wine，无 WGC API 与真实 `EnumWindows`，故以行为级 mock 验证状态迁移，真机效果仍需用户复验（见 78.6）。
+
+### 78.2 根因 A：`fail_hwnds` 永久黑名单
+
+```python
+# V1.61 wgc_ensure()
+if time.time() - start_ts < 1.5:
+    return 'pending'
+_WGC_STATE['fail_hwnds'].add(hwnd)   # ← 永久拉黑
+wgc_stop()
+return 'failed'
+...
+if failed:
+    return 'failed'                  # ← 永不重试
+```
+任何一次"启动后 1.5s 内未收到首帧"都永久拉黑该 hwnd。真机上 WGC 会话初始化耗时受窗口类型影响：eslyric 分层歌词窗、硬件加速窗首帧常超过 1.5s。一旦某次慢启动，此后永远走 PrintWindow/矩形抓屏——被遮挡即黑。这不是随机失效，而是**一次失败后的永久降级**。
+
+### 78.3 根因 B：歌词首帧空窗直接黑帧
+
+`grab_window()` 歌词路径中，`wgc_ensure()` 返回 `pending` 的空窗里 WGC 分支整体跳过；PrintWindow 对 `WS_EX_LAYERED` 透明窗常返回全黑或带背景；旧版无缓存，直接 `return self._black_frame()` → 歌词黑屏闪烁。
+
+### 78.4 根因 C：刷新枚举三重叠加
+
+`_on_refresh()` 把三件事塞进同一个 `try`：`display_capture.refresh()`、`enumerate_capture_sources()`、UI 更新——任一异常整体放弃。同时 `enumerate_windows()` 存在：按 **title** 去重（同名不同窗口只留第一个）、callback 内 `except: pass` 静默吞异常、外层异常直接 `return []`、无重试（刷新撞上窗口创建/销毁竞态即漏项）。
+
+### 78.5 修复与证据
+
+| 问题 | 修复 | 可验证证据 |
+|---|---|---|
+| 永久黑名单 | `fail_until`/`fail_count` 指数退避 1.5/3/6/12/24/30s，到期自动重试；首帧到达 `_wgc_clear_fail()` 清零 | F43：退避期返回 `failed` 且**不调用** `wgc_start`；把 `fail_until` 改为过去时间后自动重启并返回 `pending` |
+| 首帧宽限短 | `_WGC_FIRST_FRAME_GRACE = 3.0` | F23：`start_ts=now-4.0` 判超时，`now-2.0` 仍 pending |
+| 会话互踩 | 退避期直接返回，不再 `wgc_start()`（其内部无条件 `wgc_stop()`） | F43：`wgc_start` 调用次数严格为 1 |
+| 歌词闪黑 | `lyrics_fallback_frame(last, black)`：WGC/PW 无帧 → 复用 `_last_lyrics_frame` → 才黑底 | F44：mock WGC failed + PW None，返回上一帧（像素值 77）；清空后返回全黑 |
+| 切换缺预热 | `_on_source_select()` 选中 window 主动 `wgc_ensure(hwnd)` | 源码静态断言 |
+| 刷新整体失败 | 拆分异常域、失败保留上次列表、空列表 `root.after(200ms)` 重试 | F46：mock 句柄刷新+枚举均抛异常 → 旧列表保留且触发一次 200ms 重试；正常枚举 → 新列表且不重试 |
+| 同名窗口丢失 | 按 **hwnd** 去重 | F45：两个同标题不同 hwnd(51/52) 均保留 |
+| 枚举静默失败 | 跳过去因统计日志 + 函数属性 `_last` 缓存兜底 | F45：第二次 `EnumWindows` 抛异常 → 返回第一次缓存结果 |
+
+### 78.6 局限
+
+- **真机不可复现**：沙箱无 WGC API（`windows_capture` 依赖 WinRT），`EnumWindows` 亦为 mock。上述是"状态机 + 行为级 mock"层证据，**不能替代真机复验**。需在实机确认：切换窗口后前 3 秒被遮挡是否仍保持内容、歌词是否不再闪黑、刷新是否稳定列出全部窗口。
+- **退避参数权衡**：3.0s 宽限意味着真失败的窗口要等 3s 才降级（旧版 1.5s）；歌词已有上一帧兜底，视觉可接受。若需更快降级可下调 `_WGC_FIRST_FRAME_GRACE`，但会提高慢启动窗口误判率。
+- **上一帧复用时效**：`_last_lyrics_frame` 会短暂显示旧歌词（滞后一帧到数秒，取决于 WGC 恢复速度）。这是"宁可滞后不要闪黑"的取舍；切换投屏源时清空缓存避免串窗。
+- **200ms 重试只做一次**：避免无限递归；若窗口 200ms 后仍未出现，需用户再次点刷新。
+
+### 78.7 验证与交付
+
+回归 **46 PASS / 0 FAIL**（新增 F43~F46；历史 F21/F23/F28 断言按新语义同步）。平铺工作区与仓库分层两种布局均实测 46 PASS。源码/测试已同步至 `src/` 与 `tests/`，CHANGELOG/README/HANDOVER 同步。

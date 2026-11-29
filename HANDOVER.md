@@ -1,7 +1,7 @@
 # MSU2 MINI Demo —— 智能体迁移继承指南
 
 > 面向接手本项目的 AI 智能体 / 开发者。读完本文 + README.md，即可无损接续开发。
-> 当前版本：**V1.61** · 最后更新：2026-11-29 · 完善者：icecity0079
+> 当前版本：**V1.61r2（V1.62 稳定性修复批次）** · 最后更新：2026-11-29 · 完善者：icecity0079
 
 ---
 
@@ -22,7 +22,7 @@
 | 3 | `CHANGELOG.md` | V1.26~V1.61 逐版本功能变更 | 19KB |
 | 4 | `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md` | **核心技术档案**，76 章，每章 = 需求→根因→改造→证据→局限 | 216KB |
 | 5 | `src/MSU2_MINI_DemoV1.61_最终版.py` | 最新可读源码（单文件，约 21 万字节） | 209KB |
-| 6 | `tests/最终版验证测试.py` | 40 项回归测试 F1~F40 | 83KB |
+| 6 | `tests/最终版验证测试.py` | 46 项回归测试 F1~F46 | 92KB |
 | 7 | `tools/build_auto_version.py` | 自动版本构建器（版本号 +1 → 改源码/spec/测试 → Wine 打包） | 5.6KB |
 | 8 | `docs/版本记录.txt` | V1.8~V1.61 构建时间线 | 6KB |
 
@@ -65,8 +65,8 @@ MSU2_MINI_Demo_OpenSource/
 1. **版本号单一来源**：`version.txt`。每次发布用 `tools/build_auto_version.py` 自动 +1，
    它会同步源码版本标记、PyInstaller spec、验证脚本的 `FINAL` 指向。
    - 注意：构建器的测试同步只改 `FINAL = BASE / '...'` 这一行，F36 等历史测试仍读 V1.57 源码，勿整体替换。
-2. **回归先行**：任何改动后必须跑 `python3 tests/最终版验证测试.py`，当前 **40 PASS / 0 FAIL**。
-   新增功能要补对应 F 编号测试（当前最大 F40）。
+2. **回归先行**：任何改动后必须跑 `python3 tests/最终版验证测试.py`，当前 **46 PASS / 0 FAIL**。
+   新增功能要补对应 F 编号测试（当前最大 F46）。
 3. **证据化记录**：每章改造在 `docs/逆向解析报告` 里按「需求 → 根因 → 核心规则 → 证据 → 局限 → 交付」六段写。
 4. **不照搬、只重建**：输出等价功能实现，不复制受版权保护的原始源码或资源。
 5. **合规边界**：仅用于学习/研究/个人合法设备；原始 exe 与官方指南版权归原权利方，禁止破解授权或商业克隆。
@@ -86,7 +86,13 @@ MSU2_MINI_Demo_OpenSource/
 - ZN 关键修复：歌词窗按高度缩放、桌面/普通窗体按长宽比例（V1.52 隔离）；
   选窗体绝不置前（V1.48）；超界时 PrintWindow 优先（V1.54 真机日志结论）。
 - V1.61：投屏来源下拉用 `ttk::combobox::PopdownWindow` 把 popdown listbox `-height` 从 10 改为 20，
-  并用 `postcommand` 每次展开前重设，防止主题切换重置。
+  并用 `postcommand` 每次展开前重设，防止主题切换重置；展开宽度经 place 临时放大到 450px 后异步恢复。
+- **V1.62 抗遮挡三不要**：① 不要用永久 `fail_hwnds` 黑名单（一次慢启动会永久失去 WGC，改 `fail_until` 指数退避）；
+  ② 不要在 WGC `pending` 空窗直接返回黑帧（歌词要复用 `_last_lyrics_frame`）；
+  ③ 不要依赖采集线程首次调用才启动 WGC（`_on_source_select` 选中窗口时主动预热）。
+- **V1.62 枚举三不要**：① 不要按 title 去重（同名不同窗口会丢，改按 hwnd）；
+  ② 不要把句柄刷新/显示器枚举/窗体枚举塞进一个 `try`（拆分异常域，失败保留上次列表）；
+  ③ 不要静默吞 callback 异常（记 `窗体枚举跳过统计`，空结果 200ms 后重试一次）。
 
 ### 4.3 托盘（ctypes 踩坑重灾区）
 - **不要用 `CreateWindowW`**（C 宏，非 DLL 导出）；用 `CreateWindowExW`（12 参）——V1.57/V1.58 两次翻车结论。
@@ -104,7 +110,7 @@ MSU2_MINI_Demo_OpenSource/
 
 ```bash
 # 1) 回归验证（Linux 沙箱可跑，无需 DISPLAY）
-python3 tests/最终版验证测试.py        # 期望 40 PASS / 0 FAIL
+python3 tests/最终版验证测试.py        # 期望 46 PASS / 0 FAIL
 
 # 2) 新增版本（在 Wine + PyInstaller 环境）
 python3 tools/build_auto_version.py    # 版本号 +1，改源码/spec/测试，打包 exe 到 /workspace
@@ -126,17 +132,18 @@ assert len(names) >= 980 and any('_tk_data' in n for n in names)
 ## 6. 当前状态与未完成事项
 
 ### 已完成
-- V1.61 全部功能与 40 项回归，exe 已打包并校验。
+- V1.61 全部功能 + V1.62 稳定性修复（WGC 退避、歌词首帧兜底、枚举按 hwnd 去重与刷新重试），
+  46 项回归通过；V1.61 exe 已打包校验，V1.62 修复批次尚未重新编译（待用户确认是否更新 Release）。
 - 源码 docstring / `GITHUB_URL` / 「关于」对话框已标注完善者 icecity0079 与开源地址。
-- README / CHANGELOG / 版本记录 / 逆向报告同步至 V1.61。
-- 本地 Git 仓库 23 个 commit，最新 `0f5c05e`。
+- README / CHANGELOG / 逆向报告（第七十八章）同步至 V1.62 修复批次。
+- 本地 Git 仓库最新提交 `2be5de6`；V1.62 改动为工作区未提交状态。
 
 ### 部署状态
 - **GitHub 已发布**：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource>（公开，main 分支），
   全部历史版本源码与 exe 已推送。克隆即可接续：
   ```bash
   git clone https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource.git
-  cd MSU2_MINI_Demo_OpenSource && python3 tests/最终版验证测试.py   # 40 PASS / 0 FAIL
+  cd MSU2_MINI_Demo_OpenSource && python3 tests/最终版验证测试.py   # 46 PASS / 0 FAIL
   ```
 - 后续如需从本地工作区再推送，可用 `tools/upload_to_github.sh`（gh / PAT 双模式）。
 
@@ -144,7 +151,7 @@ assert len(names) >= 980 and any('_tk_data' in n for n in names)
 - **真机验证缺口**：WGC 捕获、托盘菜单弹窗、歌词窗 alpha 合成需 Windows 10 1903+/11 真机确认；
   沙箱（Wine/Xvfb）只做 mock 状态机与静态契约验证。
 - **测试脚本兼容两种布局**：平铺工作区（源码与测试同级）与仓库分层（测试在 `tests/`、源码在 `src/`、字节码在 `docs/`），
-  均实测 40 PASS / 0 FAIL。
+  均实测 46 PASS / 0 FAIL。
 
 ---
 
@@ -158,7 +165,7 @@ assert len(names) >= 980 and any('_tk_data' in n for n in names)
 ## 8. 接手清单（New Agent Checklist）
 
 - [ ] 读 README.md + 本文 HANDOVER.md
-- [ ] 运行 `python3 tests/最终版验证测试.py`，确认 40 PASS / 0 FAIL
+- [ ] 运行 `python3 tests/最终版验证测试.py`，确认 46 PASS / 0 FAIL
 - [ ] 按版本号在 `docs/逆向解析报告` 中定位待改功能的历史决策
 - [ ] 改动后补测试 + 更新报告 + 更新 CHANGELOG
 - [ ] 用 `build_auto_version.py` 升版本并打包
