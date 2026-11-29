@@ -314,6 +314,13 @@
 | V1.60 | 2026-11-29 17:06:47 | `MSU2_MINI_DemoV1.60_最终版.exe` —— 托盘菜单改tkinter原生菜单(中文显示根治，Win32菜单降为后备) |
 | V1.61 | 2026-11-29 17:28:00 | `MSU2_MINI_DemoV1.61_最终版.exe` —— 投屏来源下拉展开高度翻倍(10→20行)+「关于」标注完善者icecity0079与开源地址+40项回归 |
 
+## V1.61 修订（同版本重新编译，2026-11-29 21:11）
+
+- **投屏来源下拉展开宽度 3 倍**：窗口标题过长被截断。ttk 的 `PlacePopdown` 强制 popdown 宽度=combobox 实际像素宽；在 `postcommand`（早于 PlacePopdown）里把 place 宽度临时放大到 450px(150×3)，展开后 `after(30)` 恢复 150px，收起布局不变、展开列表显示完整。高度仍 20 行。
+- **完善者身份强化**：源码 docstring + 「关于」对话框补充 `完善者：icecity0079（开源维护 / 功能完善）`，新增 `GITHUB_RELEASE_URL`，关于里同时展示仓库地址与 Release 下载页。
+- 回归 **42 PASS / 0 FAIL**（新增 F41 宽度、F42 完善者信息）。
+- exe 重建：984 条目、tcl/tk/wgc 齐全。构建环境修复：Wine 下 PyInstaller 因缺 `TCL_LIBRARY`/`TK_LIBRARY` 误判 tkinter 损坏，补环境变量后 hook 正常触发。
+
 ## 首个 GitHub Release（v1.61）
 
 - 标签：`v1.61`，页面：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases/tag/v1.61>

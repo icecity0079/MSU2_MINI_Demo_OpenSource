@@ -15,8 +15,9 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 这是"可读的等价逻辑"，非逐字原始源码，供学习/改造参考。
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
-完善者 : icecity0079
-开源地址 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
+完善者 : icecity0079（开源维护 / 功能完善）
+开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
+发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
 """
 
@@ -281,16 +282,20 @@ _ID_TRAY = 1                 # 托盘图标 ID
 _ID_RESTORE = 1001           # 菜单「恢复」命令 ID
 _ID_EXIT = 1002              # 菜单「退出」命令 ID
 _ID_ABOUT = 1003             # V1.61: 菜单「关于」命令 ID
-# V1.61: 「关于」信息（完善者 / GitHub 地址）——集中为常量，发布前改这一行即可
+# V1.61: 「关于」信息（完善者 / GitHub 地址）——集中为常量，发布前改这里即可
+# 完善者身份 + 开源仓库 + Release 下载页，程序内「关于」对话框完整展示。
 GITHUB_URL = 'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource'
+GITHUB_RELEASE_URL = GITHUB_URL + '/releases'
 _ABOUT_TITLE = '关于 MSU2 MINI Demo'
 _ABOUT_TEXT = (
     'MSU2 MINI Demo —— 上位机程序（逆向重建与功能扩展版）\n\n'
-    '完善者：icecity0079\n'
+    '完善者：icecity0079（开源维护 / 功能完善）\n'
     '本程序由 MSU2_MINI_DemoV1.6.exe 经字节码级逆向、等价重建而来，\n'
     '并在真机反馈驱动下持续迭代至 V1.61。\n\n'
-    '开源仓库 / 开发文档 / 完整版本记录：\n'
+    'GitHub 开源仓库（源码 / 开发文档 / 完整版本记录）：\n'
     + GITHUB_URL + '\n\n'
+    'Release 发布下载（exe / 底图设计器 / 继承包）：\n'
+    + GITHUB_RELEASE_URL + '\n\n'
     '许可证：MIT\n'
     '构建：Python 3.11 + tkinter + PyInstaller'
 )
@@ -4278,10 +4283,18 @@ def UI_Page():
                                  state='readonly', width=18, font=FONT)
     _SOURCE_COMBO.place(x=M + 290, y=176, width=150, height=28, anchor='w')
 
-    # V1.61: 投屏来源下拉展开高度翻倍。ttk.Combobox 的 popdown 列表默认只显示
-    # 10 行，窗体一多就要反复滚动；这里把 listbox 高度设为 20 行（2 倍），
-    # 并在每次展开前重新应用，避免主题切换后被重置。
+    # V1.61: 投屏来源下拉展开列表优化。
+    #  1) 高度：popdown 列表默认只显示 10 行，窗体一多要反复滚动 → 设为 20 行。
+    #  2) 宽度：窗口标题很长时下拉项文字被截断。ttk 的 PlacePopdown 用
+    #     `wm geometry $popdown ${w}x${H}` 强制 popdown 宽度 = combobox 的实际
+    #     像素宽度；而 postcommand 在 PlacePopdown 之前执行，所以这里在
+    #     postcommand 里把 combobox 的 place 宽度临时放大到 3 倍(150→450px)，
+    #     让 PlacePopdown 据此创建宽 popdown，再用 after 异步把 combobox 恢复
+    #     到 150px（popdown 是独立 Toplevel，geometry 已定不受恢复影响）。
+    #     这样收起时界面布局不变，展开时却能显示完整视频源名称。
     _SOURCE_POPDOWN_ROWS = 20
+    _SOURCE_COMBO_W = 150              # 收起时的显示宽度（布局用）
+    _SOURCE_POPDOWN_W = _SOURCE_COMBO_W * 3   # 展开时的列表宽度（3 倍）
 
     def _set_source_popdown_height(rows=_SOURCE_POPDOWN_ROWS):
         try:
@@ -4291,7 +4304,18 @@ def UI_Page():
         except Exception as _e:
             print(f'投屏来源下拉高度设置失败: {_e}')
 
-    _SOURCE_COMBO.configure(postcommand=_set_source_popdown_height)
+    def _source_popdown_post():
+        """展开前：设高度 + 临时放大宽度为 3 倍；展开后异步恢复显示宽度。"""
+        _set_source_popdown_height()
+        try:
+            _SOURCE_COMBO.place(width=_SOURCE_POPDOWN_W)
+            root.update_idletasks()
+            # popdown 定位完成后恢复收起宽度（不影响已生成的 popdown geometry）
+            root.after(30, lambda: _SOURCE_COMBO.place(width=_SOURCE_COMBO_W))
+        except Exception as _e:
+            print(f'投屏来源下拉宽度设置失败: {_e}')
+
+    _SOURCE_COMBO.configure(postcommand=_source_popdown_post)
     _set_source_popdown_height()
 
     # 抗遮挡开关：默认关闭；开启后 WGC(系统级,不受遮挡) → PrintWindow → 置前抓屏

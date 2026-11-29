@@ -3271,3 +3271,55 @@ _set_source_popdown_height()
 
 ### 76.6 交付
 `MSU2_MINI_DemoV1.61_最终版.exe` / `.py`，回归 **40 PASS / 0 FAIL**。
+
+---
+
+## 第七十七章 V1.61 修订：下拉列表宽度 3 倍 + 完善者信息强化 + Wine 构建环境修复
+
+### 77.1 需求澄清
+
+用户反馈"投屏来源来源选项还是过窄"。起初理解为行数不够，经澄清真实诉求是：**展开后列表项文字被截断**——窗口标题较长时看不到完整视频源名称，需要加宽下拉列表（不是加高）。
+
+### 77.2 根因：ttk popdown 宽度被强制等于 combobox 宽度
+
+反查 ttk 源码 `::ttk::combobox::PlacePopdown`：
+```tcl
+set w [winfo width $cb]
+wm geometry $popdown ${w}x${H}+${x}+${Y}
+```
+popdown 是独立 Toplevel，宽度 `w` 直接取 combobox 实际像素宽。主界面用 `place(width=150)` 把 combobox 固定为 150px，所以展开列表也只有 150px，长标题必然截断。
+直接 `configure listbox -width` **无效**（popdown 宽度由上面的 geometry 决定，不由 listbox -width 决定）。实测确认。
+
+### 77.3 改造：postcommand 临时放大 + after 异步恢复
+
+`::ttk::combobox::Post` 的执行顺序是：`postcommand` → `ConfigureListbox` → `PlacePopdown`。利用 postcommand 早于 PlacePopdown：
+```python
+_SOURCE_COMBO_W = 150
+_SOURCE_POPDOWN_W = _SOURCE_COMBO_W * 3   # 450
+
+def _source_popdown_post():
+    _set_source_popdown_height()             # 保留 20 行高度
+    _SOURCE_COMBO.place(width=_SOURCE_POPDOWN_W)   # 临时放大到 450
+    root.update_idletasks()
+    root.after(30, lambda: _SOURCE_COMBO.place(width=_SOURCE_COMBO_W))  # 恢复 150
+```
+PlacePopdown 据此创建 450px 宽的 popdown；popdown 是独立窗口，geometry 已定，combobox 恢复 150px 不影响它。Xvfb 实测：Post 后 popdown geometry `480x46`，恢复后 combobox 显示宽回到 150，popdown 保持 480。收起布局不变、展开列表显示完整。
+
+### 77.4 完善者信息强化
+
+- 源码 docstring：`完善者 : icecity0079（开源维护 / 功能完善）` + 开源仓库 + 发布下载 URL。
+- 新增 `GITHUB_RELEASE_URL = GITHUB_URL + '/releases'`。
+- 「关于」对话框：完善者身份带括号说明，分两行展示「GitHub 开源仓库」与「Release 发布下载（exe / 底图设计器 / 继承包）」。
+
+### 77.5 构建环境修复（Wine）
+
+重新打包时 exe 只剩 58 条目、缺 `_tcl_data`/`_tk_data`，日志报 `tkinter installation is broken`。排查：
+- Wine 里 `tkinter.Tcl()` 正常（`available=True`），但 PyInstaller 分析子进程找不到 tcl 库，导致 `_get_tcl_tk_info()` 返回 None。
+- 尝试 Xvfb、patch `_check_tkinter_fully_usable` 均无效——真正缺的是环境变量。
+- **解决**：打包时加 `TCL_LIBRARY='C:\Python311\tcl\tcl8.6'`、`TK_LIBRARY='C:\Python311\tcl\tk8.6'`，`hook-_tkinter.py` 与 `pyi_rth__tkinter.py` 正常触发，exe 恢复 984 条目。构建工具 patch 已回滚，不留污染。
+
+### 77.6 验证与交付
+
+- 回归 **42 PASS / 0 FAIL**（新增 F41 宽度 3 倍 + F42 完善者信息，含行为级 mock：断言宽度序列 `[450,150]`）。
+- exe：984 条目，tcl/tk/windows_capture/base_library 齐全，sha256 `f05d4953…4e20c27f`。
+- 交付：V1.61 源码/测试/exe 同步仓库，同版本重新编译后更新 GitHub Release v1.61 资产。

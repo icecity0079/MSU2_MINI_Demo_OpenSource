@@ -1775,7 +1775,7 @@ f40_static = (
     '_SOURCE_POPDOWN_ROWS = 20' in src and
     "ttk::combobox::PopdownWindow" in src and
     "_SOURCE_COMBO.tk.call(popdown + '.f.l', 'configure', '-height', rows)" in src and
-    '_SOURCE_COMBO.configure(postcommand=_set_source_popdown_height)' in src and
+    '_SOURCE_COMBO.configure(postcommand=_source_popdown_post)' in src and
     '    _set_source_popdown_height()\n' in src and
     'def _set_source_popdown_height(rows=_SOURCE_POPDOWN_ROWS):' in src
 )
@@ -1814,6 +1814,75 @@ except Exception as _e:
 report('F40 V1.61：投屏来源下拉展开高度翻倍(10→20行)',
        f40_static and f40_behavior,
        f'静态={f40_static} 行为={f40_behavior}')
+
+# ---------- F41 V1.61：投屏来源下拉展开宽度 3 倍（150→450px） ----------
+f41_static = (
+    '_SOURCE_COMBO_W = 150' in src and
+    '_SOURCE_POPDOWN_W = _SOURCE_COMBO_W * 3' in src and
+    'def _source_popdown_post():' in src and
+    '_SOURCE_COMBO.place(width=_SOURCE_POPDOWN_W)' in src and
+    'root.update_idletasks()' in src and
+    'root.after(30, lambda: _SOURCE_COMBO.place(width=_SOURCE_COMBO_W))' in src and
+    # postcommand 必须在 PlacePopdown 之前：这里用 _source_popdown_post 接管
+    '_SOURCE_COMBO.configure(postcommand=_source_popdown_post)' in src
+)
+# 行为：模拟 postcommand → 展开时 width=450，after 回调恢复 150
+f41_behavior = False
+try:
+    _widths41 = []
+    class _FakeCombo41:
+        def __init__(self): self._w = 150
+        def place(self, **kw):
+            if 'width' in kw:
+                self._w = kw['width']
+                _widths41.append(kw['width'])
+        def tk(self, *a, **k): raise RuntimeError('no tk')
+        def configure(self, **kw): pass
+    _combo41 = _FakeCombo41()
+    class _FakeRoot41:
+        def update_idletasks(self): pass
+        def after(self, ms, cb):
+            assert ms == 30
+            cb()   # 立即执行恢复回调，验证宽度回到 150
+    # 抽取 _source_popdown_post 函数体执行（把 _set_source_popdown_height 置空）
+    _m41 = re.search(
+        r'    def _source_popdown_post\(\):\n(?:        .*\n|            .*\n)+', src)
+    if _m41:
+        _fn41 = 'def post():\n' + '\n'.join(
+            line[4:] for line in _m41.group(0).splitlines()[1:])
+        _ns41 = {
+            '_SOURCE_COMBO': _combo41,
+            'root': _FakeRoot41(),
+            '_SOURCE_POPDOWN_W': 450,
+            '_SOURCE_COMBO_W': 150,
+            '_set_source_popdown_height': lambda: None,
+            'print': print,
+        }
+        exec(_fn41, _ns41)
+        _ns41['post']()
+        # 期望序列：先 450（展开宽），after 恢复 150
+        f41_behavior = (_widths41 == [450, 150])
+        if not f41_behavior:
+            print('  F41 子项: %s' % _widths41)
+except Exception as _e:
+    print('  F41 行为异常: %s' % _e)
+
+report('F41 V1.61：投屏来源下拉展开宽度3倍(150→450px,展开后恢复)',
+       f41_static and f41_behavior,
+       f'静态={f41_static} 行为={f41_behavior}')
+
+# ---------- F42 V1.61：完善者身份 + GitHub 仓库/Release 地址 ----------
+f42_static = (
+    '完善者 : icecity0079（开源维护 / 功能完善）' in src and
+    "GITHUB_URL = 'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource'" in src and
+    "GITHUB_RELEASE_URL = GITHUB_URL + '/releases'" in src and
+    '完善者：icecity0079（开源维护 / 功能完善）' in src and
+    '+ GITHUB_URL +' in src and
+    '+ GITHUB_RELEASE_URL +' in src and
+    'Release 发布下载（exe / 底图设计器 / 继承包）：' in src
+)
+report('F42 V1.61：完善者身份+GitHub仓库/Release地址写入代码与关于',
+       f42_static, f'静态={f42_static}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
