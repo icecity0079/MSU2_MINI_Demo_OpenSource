@@ -314,4 +314,10 @@
 | V1.60 | 2026-11-29 17:06:47 | `MSU2_MINI_DemoV1.60_最终版.exe` —— 托盘菜单改tkinter原生菜单(中文显示根治，Win32菜单降为后备) |
 | V1.61 | 2026-11-29 17:28:00 | `MSU2_MINI_DemoV1.61_最终版.exe` —— 投屏来源下拉展开高度翻倍(10→20行)+「关于」标注完善者icecity0079与开源地址+40项回归 |
 
+## 首个 GitHub Release（v1.61）
+
+- 标签：`v1.61`，页面：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases/tag/v1.61>
+- 资产：`MSU2_MINI_DemoV1.61.exe`（30.95MB）、`MSU2_BackgroundDesigner.html`（底图设计器）、`MSU2_HandoverPack_V1.61.zip`（18.89MB 继承包）
+- 资产文件名用 ASCII（GitHub Release 对中文文件名返回 400）；发布说明已同步实际名称。
+
 > V1.8~V1.25 的源码与 exe 未保留在工作区，仅保留构建记录。V1.26~V1.61 的源码与 exe 完整保留。
