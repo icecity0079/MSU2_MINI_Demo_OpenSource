@@ -16,7 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
-修复批次 : V1.63（根治抗遮挡被遮挡失效：WGC/PW无帧时禁用矩形抓屏兜底，改复用上一帧；源码文件名沿用 V1.61）
+修复批次 : V1.64（根治频闪:帧源黏性锁定WGC不切PW + 枚举放宽找全窗体;源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -1080,11 +1080,14 @@ def enumerate_windows(include_hidden=True):
 
         def _cb(hwnd, _lparam):
             try:
-                if not user32.IsWindowVisible(hwnd):
+                visible = bool(user32.IsWindowVisible(hwnd))
+                if not visible and not include_hidden:
                     _skip('不可见')
                     return True
                 cls = _win_class_name(hwnd)
-                if cls in _SYS_WINDOW_CLASSES:
+                if cls in _SYS_WINDOW_CLASSES and cls != '#32770':
+                    # V1.64: #32770 是对话框类，大量真实应用主窗口（设置/播放器）
+                    # 用它，不能一刀切当系统壳过滤；其余系统壳类仍跳过。
                     _skip('系统壳类')
                     return True
                 pid = wintypes.DWORD()
@@ -1111,7 +1114,10 @@ def enumerate_windows(include_hidden=True):
                 ex = _win_exstyle(hwnd)
                 is_tool = bool(ex & WS_EX_TOOLWINDOW)
                 is_layered = bool(ex & WS_EX_LAYERED)
-                is_hidden = is_tool or is_layered or (not title)
+                # V1.64: 不可见窗口(IsWindowVisible=False)也算隐藏窗候选——
+                # 真机上 eslyric 暂停/最小化、工具窗在切桌面时会短暂不可见，
+                # 旧版一律 skip 导致"刷新找不到窗体"。include_hidden 时纳入。
+                is_hidden = (not visible) or is_tool or is_layered or (not title)
 
                 if is_hidden:
                     if not include_hidden:
@@ -1124,11 +1130,14 @@ def enumerate_windows(include_hidden=True):
                     parts = [p for p in (pn, cls) if p]
                     base = title or '·'.join(parts) or '窗口'
                     tag = ('【透明窗】' if is_layered else
-                           ('【工具窗】' if is_tool else '【无标题】'))
+                           ('【工具窗】' if is_tool else
+                            ('【隐藏窗】' if not visible else '【无标题】')))
                     label = f'{tag}{base} #{int(hwnd) & 0xFFFF}'
                     found.append((int(hwnd), label))
                 else:
-                    if title == 'Program Manager' or w < 120 or h < 80:
+                    # V1.64: 普通窗尺寸门槛 120×80 → 60×40。真机上小工具窗、
+                    # 固定面板（如媒体控制条 80×50）被旧门槛挡掉，用户"找不到"。
+                    if title == 'Program Manager' or w < 60 or h < 40:
                         _skip('普通窗过小/桌面')
                         return True
                     found.append((int(hwnd), title))
@@ -1154,7 +1163,9 @@ def enumerate_windows(include_hidden=True):
             continue
         seen.add(hwnd)
         out.append((hwnd, title))
-        if len(out) >= 80:
+        # V1.64: 上限 80 → 200。多窗口桌面（浏览器标签窗/IDE/资源管理器一堆）
+        # 时旧上限会截断，后开的窗口排在 EnumWindows 尾部而"找不到"。
+        if len(out) >= 200:
             break
     if out:
         enumerate_windows._last = list(out)
@@ -1222,6 +1233,10 @@ _WGC_LOCK = threading.Lock()
 # 的 WGC 会话初始化要 2s 以上，旧 1.5s 一到就判失败并永久拉黑，表现为
 # "抗遮挡/歌词黑底有时不生效"。延长宽限期 + 退避重试双管齐下。
 _WGC_FIRST_FRAME_GRACE = 3.0
+# V1.64 频闪根治：WGC 帧源黏性时长。WGC 出过帧后，空窗期在这段时间内一律
+# 复用上一帧、不切 PrintWindow（两者内容/尺寸不同会逐帧交替 = 频闪）。
+# 超过该时长仍无 WGC 帧才认定 WGC 失联、允许降级到 PW。
+_WGC_STICK_SEC = 6.0
 _WGC_STATE = {
     'ctrl': None,            # CaptureControl
     'hwnd': 0,
@@ -1926,41 +1941,75 @@ class DisplayCapture:
                 self._diag_capture(hwnd, path)
                 return frm
 
-            if anti_occlusion:
-                if outside:
-                    # 1) 超界：PrintWindow 优先（唯一能抓屏幕外整窗的路径）
-                    #    节流 0.12s——超界场景需要高频重试以便窗口回到屏幕内即时恢复，
-                    #    但避免每帧都创建 DC/位图的开销。
-                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
-                        self._pw_retry_ts = now
-                        frm = self._grab_printwindow(hwnd)
-                        if frm is not None and not _is_blank(frm):
-                            return _cache(frm, '超界-PrintWindow优先')
-                    # 2) PW 无帧/全黑：WGC 回退（含屏幕内部分，至少不是全黑）
-                    if wgc_ensure(hwnd) == 'ready':
-                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
-                        if frm is not None:
-                            return _cache(frm, '超界-WGC回退')
-                else:
-                    # 1) 未超界：WGC 优先（抗遮挡，抓窗口真实纹理）
-                    if wgc_ensure(hwnd) == 'ready':
-                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
-                        if frm is not None:
-                            return _cache(frm, '普通-WGC')
-                    # 2) WGC 无帧(pending/failed)：PrintWindow 节流重试。
-                    #    V1.63: 节流 0.5s → 0.12s，缩短 WGC 首帧空窗期，
-                    #    让 PW 尽快补帧（PW 本身也抗遮挡）。
-                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
-                        self._pw_retry_ts = now
-                        frm = self._grab_printwindow(hwnd)
-                        if frm is not None and not _is_blank(frm):
-                            return _cache(frm, '普通-PrintWindow')
-                # 3) V1.63 核心：WGC/PW 都无帧，绝不回退矩形抓屏（会抓到遮挡物）。
-                #    复用同一窗口的上一帧；无上一帧则返回 None 保留 LCD 上一帧。
+            def _reuse_last(tag):
+                """V1.64 帧源黏性：复用同一窗口上一帧，避免帧源跳变造成频闪。"""
                 if (getattr(self, '_last_window_hwnd', 0) == int(hwnd) and
                         getattr(self, '_last_window_frame', None) is not None):
-                    self._diag_capture(hwnd, '抗遮挡-复用上一帧(绝不抓遮挡物)')
+                    self._diag_capture(hwnd, tag)
                     return self._last_window_frame
+                return None
+
+            # V1.64 频闪根治：帧源黏性（frame-source stickiness）。
+            # 旧版每帧都"WGC 优先，无帧就 PW"——WGC 会话重启/首帧空窗期间，
+            # 0.12s 节流的 PW 频繁返回 PrintWindow 帧，与 WGC 帧内容/尺寸不同，
+            # 两者逐帧交替 => 用户看到频闪。
+            # 新版：以 _frame_kind 记住上次成功的帧源；一旦 WGC 出过帧，就锁定
+            # 在 WGC（空窗期复用上一帧，绝不切 PW），直到 WGC 连续 _WGC_STICK_MS
+            # 无帧才允许切到 PW；PW 一旦成功也锁定，避免逐帧在两源间横跳。
+            if getattr(self, '_frame_kind_hwnd', 0) != int(hwnd):
+                # 换窗口：重置帧源黏性与 PW 计时
+                self._frame_kind_hwnd = int(hwnd)
+                self._frame_kind = ''
+                self._frame_kind_ts = now
+                self._pw_retry_ts = 0.0
+
+            if anti_occlusion:
+                kind = getattr(self, '_frame_kind', '')
+                _stick_sec = globals().get('_WGC_STICK_SEC', 6.0)
+                wgc_stick = (now - getattr(self, '_frame_kind_ts', 0.0)) < _stick_sec
+
+                if outside:
+                    # 超界：PrintWindow 优先（唯一能抓屏幕外整窗的路径，V1.54 结论）
+                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
+                        self._pw_retry_ts = now
+                        frm = self._grab_printwindow(hwnd)
+                        if frm is not None and not _is_blank(frm):
+                            self._frame_kind = 'pw'
+                            self._frame_kind_ts = now
+                            return _cache(frm, '超界-PrintWindow优先')
+                    # PW 无帧/全黑：WGC 回退
+                    if wgc_ensure(hwnd) == 'ready':
+                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
+                        if frm is not None:
+                            self._frame_kind = 'wgc'
+                            self._frame_kind_ts = now
+                            return _cache(frm, '超界-WGC回退')
+                else:
+                    # 未超界：WGC 优先（抗遮挡，抓窗口真实纹理）
+                    if wgc_ensure(hwnd) == 'ready':
+                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
+                        if frm is not None:
+                            self._frame_kind = 'wgc'
+                            self._frame_kind_ts = now
+                            return _cache(frm, '普通-WGC')
+                    # V1.64 频闪根治：WGC 出过帧且在黏性期内 → 复用上一帧，
+                    # 绝不切 PW（WGC 帧与 PW 帧内容/尺寸不同，交替即频闪）。
+                    if kind == 'wgc' and wgc_stick:
+                        held = _reuse_last('普通-WGC空窗-锁定复用上一帧')
+                        if held is not None:
+                            return held
+                    # WGC 从未成功或失联超时：PW 回退（节流 0.5s 降 GDI 抖动）
+                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.5:
+                        self._pw_retry_ts = now
+                        frm = self._grab_printwindow(hwnd)
+                        if frm is not None and not _is_blank(frm):
+                            self._frame_kind = 'pw'
+                            self._frame_kind_ts = now
+                            return _cache(frm, '普通-PrintWindow')
+                # WGC/PW 都无帧：绝不回退矩形抓屏（会抓到遮挡物）。
+                held = _reuse_last('抗遮挡-复用上一帧(绝不抓遮挡物)')
+                if held is not None:
+                    return held
                 self._diag_capture(hwnd, '抗遮挡-全路径失败无上一帧')
                 return None
 
@@ -4473,6 +4522,12 @@ def UI_Page():
                 try:
                     if display_capture is not None:
                         display_capture.__dict__.pop('_last_lyrics_frame', None)
+                        # V1.64: 切换窗口必须重置帧源黏性，否则沿用上一窗口的
+                        # WGC/PW 源类型会在新窗口空窗期误锁源或误复用旧帧。
+                        display_capture.__dict__.pop('_frame_kind', None)
+                        display_capture.__dict__.pop('_frame_kind_hwnd', 0)
+                        display_capture.__dict__.pop('_frame_kind_ts', None)
+                        display_capture.__dict__.pop('_last_window_frame', None)
                     wgc_ensure(s['hwnd'])
                 except Exception as e:
                     print(f'WGC 预热失败(仍按回退链抓屏): {e}')
@@ -4504,6 +4559,10 @@ def UI_Page():
                 wgc_stop()
                 if display_capture is not None:
                     display_capture.__dict__.pop('_last_lyrics_frame', None)
+                    display_capture.__dict__.pop('_frame_kind', None)
+                    display_capture.__dict__.pop('_frame_kind_hwnd', 0)
+                    display_capture.__dict__.pop('_frame_kind_ts', None)
+                    display_capture.__dict__.pop('_last_window_frame', None)
                 if get_lyrics_black():
                     _LYRICS_VAR.set(0)
                     set_lyrics_black(False)
@@ -4550,8 +4609,19 @@ def UI_Page():
                      if s and s['kind'] == old['kind'] and
                      ((s['kind'] == 'window' and s['hwnd'] == old['hwnd']) or
                       (s['kind'] == 'monitor' and s['index'] == old['index']))), -1)
+        if keep < 0 and old['kind'] == 'window':
+            # V1.64: hwnd 变了(窗口重建)但标题相同 → 按标题找回，别直接回退主屏。
+            # 真机上刷新后应用进程重启会换新 hwnd，旧逻辑导致"投屏目标跳回主屏"。
+            _old_title = (old.get('title') or '').strip()
+            _by_title = next(
+                (i for i, (s, _) in enumerate(_sources)
+                 if s and s['kind'] == 'window' and
+                 (s.get('title') or '').strip() == _old_title and _old_title), -1)
+            if _by_title >= 0:
+                keep = _by_title
+                print(f'原窗口 hwnd 已变更，按标题「{_old_title}」重新匹配')
         if keep < 0:
-            # 原目标已消失：回退到主屏
+            # 原目标确实消失：回退到主屏
             keep = next((i for i, (s, _) in enumerate(_sources)
                          if s and s['kind'] == 'monitor' and s['index'] == 1),
                         next((i for i, (s, _) in enumerate(_sources) if s), 0))

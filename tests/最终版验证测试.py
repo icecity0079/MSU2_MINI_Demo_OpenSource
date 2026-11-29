@@ -409,7 +409,7 @@ _f21_wins = [
     (12, False, '隐藏窗口',       900, (0, 0, 800, 600)),    # 过滤:不可见
     (13, True,  '',               900, (0, 0, 800, 600)),    # 过滤:无标题
     (14, True,  '自身程序', _os.getpid(), (0, 0, 800, 600)), # 过滤:自身
-    (15, True,  '小提示条',       900, (0, 0, 100, 50)),     # 过滤:过小
+    (15, True,  '小提示条',       900, (0, 0, 50, 30)),      # 过滤:过小(V1.64门槛60×40)
     (16, True,  'Chrome 浏览器', 900, (0, 0, 800, 600)),     # 过滤:同名重复
     (17, True,  '微信',           901, (100, 100, 900, 700)),# 保留
     (18, True,  'Program Manager',900, (0, 0, 1920, 1080)),  # 过滤:系统壳
@@ -805,7 +805,7 @@ try:
         1001: {'title': '', 'cls': 'eslyric_wnd', 'ex': 0x00080000 | 0x00000080,
                'rect': (100, 100, 140, 160), 'pid': 9001},  # 分层工具窗 → 纳入
         1002: {'title': '普通小窗', 'cls': 'NormalWnd', 'ex': 0,
-               'rect': (200, 200, 260, 240), 'pid': 9002},  # 有标题但过小 → 过滤
+               'rect': (200, 200, 250, 230), 'pid': 9002},  # 50×30 过小 → 过滤(V1.64门槛60×40)
     }
     class _BUF:
         def __init__(self, n): self.value = ''
@@ -2317,6 +2317,98 @@ finally:
 report('F47 V1.63：抗遮挡无帧禁用矩形抓屏(复用上一帧,根治遮挡失效)',
        f47_static and f47_behavior,
        f'静态={f47_static} 行为={f47_behavior}')
+
+# ---------- F48 V1.64：帧源黏性抑频闪 + 枚举放宽 + 按标题兜底 ----------
+# 用户反馈"还是存在查找不到的窗体 并且频闪"。频闪根因：WGC 首帧空窗期 0.12s
+# 节流的 PW 与 WGC 帧内容/尺寸不同、逐帧交替。修复：帧源黏性锁定。
+f48_static = (
+    '_WGC_STICK_SEC' in src and
+    "_frame_kind = 'wgc'" in src and
+    "_frame_kind = 'pw'" in src and
+    "kind == 'wgc' and wgc_stick" in src and
+    '普通-WGC空窗-锁定复用上一帧' in src and
+    "_stick_sec = globals().get('_WGC_STICK_SEC', 6.0)" in src and
+    'w < 60 or h < 40' in src and                 # 普通窗门槛放宽
+    'cls != ' in src and                           # #32770 对话框不再一刀切
+    'len(out) >= 200' in src and                   # 上限提高
+    "'【隐藏窗】'" in src and                       # 不可见窗纳入
+    '按标题「' in src                             # 刷新按标题兜底
+)
+f48_behavior = False
+_ct8_saved, _pl8_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct8 = types.ModuleType('ctypes')
+    gu8, gg8 = _U32Print(), _GDI()
+    fake_ct8.windll = types.SimpleNamespace(user32=gu8, gdi32=gg8)
+    fake_ct8.create_string_buffer = _RawBuf
+    fake_ct8.byref = lambda x: x
+    wt8 = types.ModuleType('ctypes.wintypes'); wt8.RECT = _Rect3
+    fake_ct8.wintypes = wt8
+    sys.modules['ctypes'] = fake_ct8
+    sys.platform = 'win32'
+
+    class _Clock8:
+        def __init__(self): self.t = 100.0
+        def time(self): self.t += 1.0; return self.t
+    ns8 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock8(),
+           '_is_layered_hwnd': lambda h: False,
+           '_WGC_STICK_SEC': 6.0}
+    blank8 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank8)
+    exec(compile(blank8, '<f48-blank>', 'exec'), ns8)
+    cls8 = next(n for n in tree.body
+                if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm8 = ast.Module(body=[cls8], type_ignores=[]); ast.fix_missing_locations(cm8)
+    wgc8 = {'ready': False}
+    ns8['wgc_ensure'] = lambda h: 'ready' if wgc8['ready'] else 'failed'
+    # WGC 帧=10，PW 帧=90，内容不同——交替即频闪
+    ns8['wgc_get_frame'] = lambda *a, **k: np.full((3, 4, 3), 10, dtype=np.uint8)
+    exec(compile(cm8, '<f48-cap>', 'exec'), ns8)
+
+    cap8 = ns8['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    paths8 = []
+    cap8._window_rect = lambda h: (0, 0, 4, 3)
+    cap8.rect_outside_screen = lambda r: False
+    cap8._diag_capture = lambda h, p, d='': paths8.append(p)
+    cap8._pw_retry_ts = 0.0
+
+    # 场景1：先 WGC 出帧（锁定 wgc），随后 WGC 空窗 + PW 有帧。
+    #        黏性期内必须复用 WGC 上一帧(=10)，绝不切到 PW(=90) → 无交替频闪。
+    wgc8['ready'] = True
+    f1 = cap8.grab_window(88, anti_occlusion=True)
+    ok_wgc_lock = (f1 is not None and int(f1[0, 0, 0]) == 10 and
+                   cap8._frame_kind == 'wgc')
+    wgc8['ready'] = False
+    paths8.clear()
+    cap8._pw_retry_ts = 0.0
+    cap8._grab_printwindow = lambda h: np.full((3, 4, 3), 90, dtype=np.uint8)
+    f2 = cap8.grab_window(88, anti_occlusion=True)
+    ok_sticky = (f2 is not None and int(f2[0, 0, 0]) == 10 and
+                 '普通-WGC空窗-锁定复用上一帧' in paths8)
+
+    # 场景2：黏性超时后(WGC失联>_WGC_STICK_SEC)才允许切 PW
+    cap8._frame_kind_ts = _Clock8().t - 10.0   # 伪造 10s 前的锁定时间
+    cap8._pw_retry_ts = 0.0
+    paths8.clear()
+    f3 = cap8.grab_window(88, anti_occlusion=True)
+    ok_pw_after = (f3 is not None and int(f3[0, 0, 0]) == 90 and
+                   cap8._frame_kind == 'pw')
+
+    f48_behavior = ok_wgc_lock and ok_sticky and ok_pw_after
+    if not f48_behavior:
+        print(f'  F48 子项: lock={ok_wgc_lock} sticky={ok_sticky} '
+              f'pw_after={ok_pw_after} paths={paths8}')
+except Exception as _e:
+    print('  F48 行为异常: %s' % _e)
+finally:
+    sys.platform = _pl8_saved
+    if _ct8_saved is not None:
+        sys.modules['ctypes'] = _ct8_saved
+    else:
+        sys.modules.pop('ctypes', None)
+report('F48 V1.64：帧源黏性抑频闪(WGC锁定不切PW)+枚举放宽',
+       f48_static and f48_behavior,
+       f'静态={f48_static} 行为={f48_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
