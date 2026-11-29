@@ -3135,3 +3135,58 @@ Windows API 里 `CreateWindowW` 只是 `winuser.h` 中的宏：
 `MSU2_MINI_DemoV1.58_最终版.exe` / `.py`。
 
 > 打包工程性备注：PyInstaller 6.x 的 `hook-_tkinter` 依赖隔离子进程里 `tkinter.Tcl().eval("info library")` 定位 tcl/tk 数据。若打包时发现 exe 的 CArchive 条目数从 ~984 骤降到 ~58、缺失 `_tcl_data`/`_tk_data`/`_tkinter.pyd`，说明该 hook 未触发（通常是 Wine 环境 `TCL_LIBRARY` 定位异常），产出的 exe 会启动即崩。打包后应核对 CArchive 条目数与 tcl/tk 关键条目，不能只看 PyInstaller 返回的 exit code。
+
+---
+
+## 第七十四章：V1.59 —— 托盘任务栏图标、关于菜单、配置行宽度适配
+
+### 74.1 需求
+
+1. 最小化到托盘要使用**任务栏图标**（而非系统默认空白图标）；
+2. 托盘菜单文字显示不清，且缺一个「关于」项说明修改者与 GitHub 地址；
+3. 日志输出下方的配置控件与日志框贴边、过于狭窄，需加宽适配。
+
+### 74.2 托盘图标：从 `IDI_APPLICATION` 改为 exe 任务栏图标
+
+V1.58 用 `LoadIconW(None, IDI_APPLICATION)`，拿到的是 Windows 系统默认空白应用图标，所以托盘区要么是空白页、要么是通用图标，与任务栏不一致。
+
+V1.59 新增 `_tray_load_taskbar_icon(u, shell, hinst)`，按优先级取图标并把来源写进诊断日志：
+
+```python
+# 1) exe 内嵌主图标资源 ID=1（PyInstaller icon= 参数嵌入，同时供任务栏使用）
+h = u.LoadIconW(hinst, ctypes.cast(1, wintypes.LPCWSTR))   # -> 'exe资源ID1'
+# 2) 从 exe 文件提取第一个图标（任务栏显示的就是它）
+shell.ExtractIconExW(sys.executable, 0, byref(hbig), byref(hsmall), 1)  # -> 'ExtractIconEx'
+# 3) 回退系统默认图标（V1.58 旧行为）
+```
+
+同时 PyInstaller spec 由 `icon=None` 改为 `icon='msu2_app.ico'`，生成的 exe 任务栏与托盘使用同一枚图标。
+
+### 74.3 关于菜单：中文 argtypes 根因 + 新菜单项
+
+菜单文字显示不清的根因与 V1.57 托盘不出现是**同一类问题**：`AppendMenuW` 未声明 `argtypes`，ctypes 默认把第 4 个 `LPCWSTR` 参数当 `c_int` 传入，中文字符串指针被截断 → 菜单项文字为空/乱码。V1.59 补齐：
+
+```python
+u.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
+                          ctypes.c_void_p, wintypes.LPCWSTR]
+```
+
+菜单从 2 项扩为 3 项：`恢复 / 关于 / 退出`（`_ID_ABOUT=1003`）。点「关于」经 `ui_call(_tray_about_ui)` 回投 UI 线程，弹 `messagebox.showinfo`，内容为修改者（`MSU2 RE Builder`）、逆向重建说明和 `GITHUB_URL` 常量。GITHUB_URL 集中为单一常量，发布前改一行即可全量同步（关于文案用字符串拼接引用它）。
+
+### 74.4 配置行宽度适配
+
+- 日志框 `_log_h` 178→158，底部从 y=420 收到 y=400，与烧写配置行（y=430）拉开约 30px 间距，消除贴边/重叠观感。
+- 烧写配置行路径 Label 宽 240→300、选择按钮 140→170（起点 M+300→M+310），字体行、底图行同步调整；「显示秒数」复选框随之后移到 M+495，右列「烧写 / 恢复原图」保持右对齐。日志框与配置区现在同宽铺满，不再狭窄。
+
+### 74.5 验证
+
+- 回归 **38 PASS / 0 FAIL**，新增 F38：图标加载函数与 3 级回退、`AppendMenuW.argtypes`、`_ID_ABOUT`/关于文案/GITHUB_URL、AST 校验菜单恰好 3 项、配置行宽度静态断言。
+- Wine/PyInstaller 打包成功，spec 嵌入 `msu2_app.ico`；exe 校验含 `V1.59`、无 `V1.58` 旧串、tcl/tk 与 `windows_capture` 齐全。
+
+### 74.6 局限
+
+- 沙箱 Linux 无法真跑托盘菜单与图标渲染，F38 只保证代码契约（函数存在、argtypes 完整、菜单 3 项、宽字符串参数声明正确）。真机需确认：任务栏图标与托盘图标一致、菜单中文正常显示、「关于」弹窗内容正确。
+- 「关于」里的 GitHub 地址目前是占位（`GITHUB_URL` 常量）；开源仓库尚未 push，待确定最终地址后改常量重打包即可。
+
+### 74.7 交付
+`MSU2_MINI_DemoV1.59_最终版.exe` / `.py`。

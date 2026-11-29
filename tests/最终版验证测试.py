@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.58_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.59_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1647,6 +1647,55 @@ except Exception as _e:
 report('F37 V1.58：CreateWindowExW真机修复(12参)+时间字号调小',
        f37_static and f37_argc_ok,
        f'静态={f37_static} 实参12={f37_argc_ok}')
+
+# ---------- F38 V1.59：任务栏图标 + 关于菜单 + 配置行宽度适配 ----------
+f38_icon = (
+    'def _tray_load_taskbar_icon(u, shell, hinst):' in src and
+    "LoadIconW(hinst, ctypes.cast(1, wintypes.LPCWSTR))" in src and
+    "ExtractIconExW.argtypes" in src and
+    "'exe资源ID1'" in src and "'ExtractIconEx'" in src and
+    "nid.hIcon, _icon_src = _tray_load_taskbar_icon(u, shell, hinst)" in src and
+    "托盘图标来源=%s hIcon=%s" in src
+)
+f38_about = (
+    '_ID_ABOUT = 1003' in src and
+    'GITHUB_URL = ' in src and
+    'github.com/' in src and
+    'def _tray_about_ui():' in src and
+    'messagebox.showinfo(_ABOUT_TITLE, _ABOUT_TEXT)' in src and
+    "u.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT," in src and
+    "u.AppendMenuW(hmenu, _MF_STRING, _ID_ABOUT, '关于')" in src and
+    'elif cmd == _ID_ABOUT:' in src and
+    'ui_call(_tray_about_ui)' in src and
+    # 修改者署名必须出现在关于文案里
+    'MSU2 RE Builder' in src
+)
+# AST: 菜单恰好 3 项（恢复/关于/退出），AppendMenuW 调用 3 次
+f38_menu_argc_ok = False
+try:
+    import ast as _ast38
+    _t38 = _ast38.parse(src)
+    _menu38 = [n for n in _ast38.walk(_t38)
+               if isinstance(n, _ast38.Call) and
+               isinstance(n.func, _ast38.Attribute) and n.func.attr == 'AppendMenuW']
+    # 1 次 argtypes 声明不算 Call，实际 AppendMenuW(...) 调用恰好 3 次
+    f38_menu_argc_ok = (len(_menu38) == 3)
+except Exception as _e:
+    print('  F38 AST 菜单项检查异常: %s' % _e)
+
+f38_layout = (
+    '_log_h = 158' in src and          # 日志框缩短，与配置行留间距
+    '_burn(_lab, x=M, y=_y, width=300, height=26' in src and
+    '_burn(Label8, x=M, y=_yf, width=300, height=26' in src and
+    '_burn(Label7, x=M, y=_yb, width=300, height=26' in src and
+    'x=M + 310, y=_y, width=170, height=26' in src and
+    'x=M + 310, y=_yf, width=170, height=26' in src and
+    'x=M + 310, y=_yb, width=170, height=26' in src
+)
+
+report('F38 V1.59：任务栏图标+关于菜单+配置行宽度适配',
+       f38_icon and f38_about and f38_menu_argc_ok and f38_layout,
+       f'图标={f38_icon} 关于={f38_about} 菜单3项={f38_menu_argc_ok} 布局={f38_layout}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
