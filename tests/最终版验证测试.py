@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.55_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.56_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1428,6 +1428,89 @@ finally:
 report('F34 V1.55：电子计时状态机(正计时/倒计时/暂停/重置/24h/黑底/只读联动)',
        f34_static and f34_behavior,
        f'静态={f34_static} 行为={f34_behavior}')
+
+# ---------- F35 V1.56：界面列对齐 + 隐藏到托盘 + 二次退出确认 ----------
+f35_static = (
+    'def request_app_exit(' in src and
+    'messagebox.askyesno(' in src and
+    'def hide_ui_to_tray(' in src and
+    'root.withdraw()' in src and
+    "text='隐藏界面'" in src and
+    'class _NOTIFYICONDATAW' in src and
+    'Shell_NotifyIconW' in src and
+    '_ID_RESTORE = 1001' in src and
+    '_ID_EXIT = 1002' in src and
+    "'恢复'" in src and "'退出'" in src and
+    'ui_call(_tray_restore_ui)' in src and
+    'ui_call(_tray_exit_ui)' in src and
+    'tray_start()' in src and
+    'tray_stop()' in src and
+    # 计时行与设置行列对齐关键坐标
+    '_sp_h = _spin(root, M + 130, 23)' in src and
+    '_timer_btns[0].place(x=M + 290,' in src and
+    '_count_cb.place(x=M + 450,' in src and
+    '_timer_btns[2].place(x=RIGHT_BTN_X,' in src and
+    # 隐藏按钮在切换显示方向之前
+    'command=hide_ui_to_tray' in src and
+    "text='切换显示方向'" in src
+)
+
+class _FakeRoot56:
+    def __init__(self):
+        self.calls = []
+    def deiconify(self): self.calls.append('deiconify')
+    def lift(self): self.calls.append('lift')
+    def withdraw(self): self.calls.append('withdraw')
+    def attributes(self, *a): self.calls.append(('attributes', a))
+    def after(self, ms, fn): self.calls.append(('after', ms))
+
+f35_behavior = False
+try:
+    import importlib.util as _ilu
+    _spec56 = _ilu.spec_from_file_location('msu256', FINAL)
+    _m56 = _ilu.module_from_spec(_spec56)
+    _spec56.loader.exec_module(_m56)
+
+    # 1) 非 Windows 平台托盘静默降级
+    ok_no_win = (not _m56._is_windows() and _m56.tray_start() is False)
+
+    # 2) 隐藏界面 -> withdraw
+    _fake = _FakeRoot56()
+    _old_root = _m56.UI_ROOT
+    _m56.UI_ROOT = _fake
+    ok_hide = (_m56.hide_ui_to_tray() is True and 'withdraw' in _fake.calls)
+
+    # 3) 托盘恢复 -> deiconify + lift + 临时置顶
+    _fake2 = _FakeRoot56()
+    _m56.UI_ROOT = _fake2
+    _m56._tray_restore_ui()
+    ok_restore = ('deiconify' in _fake2.calls and 'lift' in _fake2.calls and
+                  any(isinstance(c, tuple) and c[0] == 'attributes' for c in _fake2.calls))
+    _m56.UI_ROOT = _old_root
+
+    # 4) 二次确认：点「否」不退出
+    _old_ask = _m56.messagebox.askyesno
+    _old_exit = _m56._do_app_exit
+    _called = []
+    _m56.messagebox.askyesno = lambda *a, **k: False
+    _m56._do_app_exit = lambda: _called.append(1)
+    ok_cancel = (_m56.request_app_exit('测试') is False and not _called)
+    # 5) 二次确认：点「是」执行退出
+    _m56.messagebox.askyesno = lambda *a, **k: True
+    ok_confirm = (_m56.request_app_exit('测试') is True and len(_called) == 1)
+    _m56.messagebox.askyesno = _old_ask
+    _m56._do_app_exit = _old_exit
+
+    f35_behavior = all([ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm])
+    if not f35_behavior:
+        print('  F35 子项: nowin=%s hide=%s restore=%s cancel=%s confirm=%s' % (
+            ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm))
+except Exception as _e:
+    print('  F35 行为异常: %s' % _e)
+
+report('F35 V1.56：界面列对齐+隐藏到托盘+二次退出确认',
+       f35_static and f35_behavior,
+       f'静态={f35_static} 行为={f35_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
