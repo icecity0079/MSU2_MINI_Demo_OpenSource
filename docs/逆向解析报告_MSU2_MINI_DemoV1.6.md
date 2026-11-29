@@ -3190,3 +3190,41 @@ u.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
 
 ### 74.7 交付
 `MSU2_MINI_DemoV1.59_最终版.exe` / `.py`。
+
+---
+
+## 第七十五章：V1.60 —— 托盘菜单中文不显示根治（改 tkinter 原生菜单）
+
+### 75.1 问题
+
+V1.59 已给 `AppendMenuW` 补齐 `argtypes`，真机反馈**托盘菜单文字仍没有正常显示**。
+
+### 75.2 根因：Win32 原生菜单在 ctypes 下不可靠
+
+连续两版在 `AppendMenuW` 上打补丁无效，判定这条路本身不稳：
+
+- `AppendMenuW` 的第 4 参 `LPCWSTR` 由 ctypes 传 Python str，在不同 Python/系统组合下字符串指针行为不一致，中文菜单项易显示为空/乱码；
+- `TrackPopupMenu` 前必须 `SetForegroundWindow(hwnd)`，但在某些前台锁场景会被系统拒绝，菜单弹出即被抢焦点闪退——表现为"点了没反应"或"文字看不到"。
+
+这与 V1.57→V1.58 托盘图标问题是同一类教训：**Win32 API 在 ctypes 下的边界行为容易踩坑，能用 Tk 原生能力解决的就不要硬调 ctypes**。
+
+### 75.3 改造：主路径改为 tkinter 菜单
+
+- 新增 `_tk_tray_menu_ui(x, y)`（**UI 线程执行**）：`tk.Menu(root, tearoff=0)` 依次加「恢复 / 关于 / 退出」+ 分隔线，用 `tk_popup(x, y)`（带 grab，比 `post` 更适合主窗口已 `withdraw()` 的托盘场景）弹出。中文由 Tk 用系统字体渲染，与本程序其他中文控件一致可靠。
+- 模块级 `_TK_TRAY_MENU` 持有菜单引用防 GC 提前销毁；每次弹出前先 `unpost()+destroy()` 上一个残留菜单，避免连续点击叠加。
+- `_tray_show_menu(hwnd)`（托盘线程）改为：取鼠标屏幕坐标 → `ui_call(_tk_tray_menu_ui, x, y)` 回投 UI 线程（遵守"不跨线程操作 tkinter"约束）→ 仅当 UI 线程未就绪时回退 Win32 菜单。
+- 原 Win32 菜单逻辑抽成 `_tray_show_win32_menu(hwnd, x, y)` 作后备，保留 argtypes 与 3 项菜单（F38 断言兼容）。
+
+### 75.4 验证
+
+- 回归 **39 PASS / 0 FAIL**，新增 F39：静态校验主路径/后备路径函数与 tk_popup/引用持有/回投调用；行为测试 mock `tk.Menu`，确认 `_tk_tray_menu_ui` 加出「恢复/关于/退出」三项、分隔线 1 条、`tk_popup(111,222)` 被调用、菜单引用被持有。
+- exe 校验含 V1.60、无旧串，tcl/tk 与 windows_capture 齐全。
+
+### 75.5 局限与真机排查
+
+- 沙箱 Linux 无法真跑托盘弹窗，F39 只保证代码契约与 mock 行为。真机需确认：点托盘图标能弹出中文菜单、三项可点、失焦自动收起。
+- 若 tkinter 菜单仍异常，看 `%TEMP%/msu2_tray_diag.log` 中 `tkinter托盘菜单已显示/失败` 与 `已投递tkinter菜单` 两类日志，可区分是"未投递"还是"UI 线程弹出失败"。
+- 保留的 Win32 后备路径仅在 UI 线程未就绪（`ui_call` 返回 False）时触发，正常情况下不会用到。
+
+### 75.6 交付
+`MSU2_MINI_DemoV1.60_最终版.exe` / `.py`。

@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.59_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.60_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1696,6 +1696,65 @@ f38_layout = (
 report('F38 V1.59：任务栏图标+关于菜单+配置行宽度适配',
        f38_icon and f38_about and f38_menu_argc_ok and f38_layout,
        f'图标={f38_icon} 关于={f38_about} 菜单3项={f38_menu_argc_ok} 布局={f38_layout}')
+
+# ---------- F39 V1.60：托盘菜单改 tkinter 原生菜单（中文显示根治） ----------
+f39_static = (
+    'def _tk_tray_menu_ui(x, y):' in src and
+    'm.tk_popup(int(x), int(y))' in src and     # tk_popup 带 grab，非 post
+    '_TK_TRAY_MENU = m' in src and              # 持有引用防 GC
+    '_TK_TRAY_MENU = None' in src and           # 模块级声明
+    'm.add_command(label=\'恢复\'' in src and
+    'm.add_command(label=\'关于\'' in src and
+    'm.add_command(label=\'退出\'' in src and
+    'ui_call(_tk_tray_menu_ui, pt.x, pt.y)' in src and   # 回投 UI 线程
+    'def _tray_show_win32_menu(hwnd, x=None, y=None):' in src and  # 后备保留
+    'root.update_idletasks()' in src and
+    # 主路径必须在后备之前（函数定义顺序）
+    src.find('def _tk_tray_menu_ui') < src.find('def _tray_show_win32_menu')
+)
+
+# 行为：mock tkinter Menu，验证 _tk_tray_menu_ui 加 3 项并 tk_popup
+f39_behavior = False
+try:
+    import importlib.util as _ilu39
+    _spec60 = _ilu39.spec_from_file_location('msu260', FINAL)
+    _m60 = _ilu39.module_from_spec(_spec60)
+    _spec60.loader.exec_module(_m60)
+
+    _calls39 = {'cmds': [], 'popup': None, 'sep': 0, 'update': 0}
+    class _FakeMenu39:
+        def __init__(self, *a, **k): pass
+        def add_command(self, **kw): _calls39['cmds'].append(kw.get('label'))
+        def add_separator(self): _calls39['sep'] += 1
+        def tk_popup(self, x, y): _calls39['popup'] = (x, y)
+        def unpost(self): pass
+        def destroy(self): pass
+    class _FakeRoot39:
+        def update_idletasks(self): _calls39['update'] += 1
+    _old_menu39 = _m60.tk.Menu
+    _old_root39 = _m60.UI_ROOT
+    _old_held39 = _m60._TK_TRAY_MENU
+    try:
+        _m60.tk.Menu = _FakeMenu39
+        _m60.UI_ROOT = _FakeRoot39()
+        _m60._TK_TRAY_MENU = None
+        _m60._tk_tray_menu_ui(111, 222)
+        f39_behavior = (_calls39['cmds'] == ['恢复', '关于', '退出'] and
+                        _calls39['popup'] == (111, 222) and
+                        _calls39['sep'] == 1 and _calls39['update'] == 1 and
+                        _m60._TK_TRAY_MENU is not None)
+        if not f39_behavior:
+            print('  F39 子项: %s' % _calls39)
+    finally:
+        _m60.tk.Menu = _old_menu39
+        _m60.UI_ROOT = _old_root39
+        _m60._TK_TRAY_MENU = _old_held39
+except Exception as _e:
+    print('  F39 行为异常: %s' % _e)
+
+report('F39 V1.60：托盘菜单改tkinter原生菜单(中文根治)',
+       f39_static and f39_behavior,
+       f'静态={f39_static} 行为={f39_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

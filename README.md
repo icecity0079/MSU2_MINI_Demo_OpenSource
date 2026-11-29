@@ -1,11 +1,11 @@
 # MSU2_MINI_Demo 逆向重建与功能扩展
 
-> 从 V1.6 原始 exe 出发，经字节码级逆向、等价重建，到 59 个版本的持续功能演进——完整保留源码、构建链路、验证体系与开发文档。
+> 从 V1.6 原始 exe 出发，经字节码级逆向、等价重建，到 60 个版本的持续功能演进——完整保留源码、构建链路、验证体系与开发文档。
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://www.microsoft.com/)
-[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.59-orange.svg)](CHANGELOG.md)
+[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.60-orange.svg)](CHANGELOG.md)
 
 ---
 
@@ -13,7 +13,7 @@
 
 本项目是 **MSU2 系列可编程 USB 屏幕**上位机程序 `MSU2_MINI_DemoV1.6.exe` 的**逆向分析与功能重建成果**。
 
-起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **59 个版本**（V1.6 → V1.59）。
+起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **60 个版本**（V1.6 → V1.60）。
 
 项目不是"照搬源码"，而是**功能等价重建 + 自主功能扩展**：
 
@@ -107,9 +107,9 @@
 | 缩放隔离 | V1.52 | 按高度缩放严格只用于歌词，桌面/普通窗体一律按长宽比例 |
 | 屏幕外捕获 | V1.53~V1.54 | stale 复用+超界检测；V1.54 真机日志推翻 WGC 假设，改为超界时 PrintWindow 优先 |
 | 电子计时 | V1.55 | 新增状态6：正计时/倒计时/暂停/重置，黑底秒级显示+3色可调+非计时态只读 |
-| 托盘与退出 | V1.56~V1.59 | 界面列对齐、隐藏到托盘、二次确认；V1.57 防呆+时间选择器放宽；V1.58 CreateWindowExW(12参)；V1.59 托盘用任务栏exe图标+「关于」菜单(修改者/GitHub)+配置行宽度适配 |
+| 托盘与退出 | V1.56~V1.60 | 界面列对齐、隐藏到托盘、二次确认；V1.57 防呆+时间选择器放宽；V1.58 CreateWindowExW(12参)；V1.59 托盘用任务栏exe图标+「关于」菜单(修改者/GitHub)+配置行宽度适配；V1.60 托盘菜单改tkinter原生菜单(中文根治) |
 
-**59 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.59 的 34 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
+**60 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.60 的 35 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
 
 ---
 
@@ -117,7 +117,7 @@
 
 ### 4.1 直接运行（Windows）
 
-1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.59_最终版.exe`。
+1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.60_最终版.exe`。
 2. 双击运行，确保已安装 USB 屏幕驱动并插上设备。
 3. 选择显示状态（PC 投屏 / PC 状态 / 电子时钟等），点击"连接设备"。
 
@@ -126,7 +126,7 @@
 ```bash
 # Windows，Python 3.11+
 pip install pyserial pillow numpy mss dxcam psutil pyautogui
-python MSU2_MINI_DemoV1.59_最终版.py
+python MSU2_MINI_DemoV1.60_最终版.py
 ```
 
 ### 4.3 回归验证
@@ -161,13 +161,13 @@ MSU2_MINI_Demo_OpenSource/
 │   ├── 逆向解析报告_MSU2_MINI_DemoV1.6.md   # 61 章开发文档（核心）
 │   ├── 使用及开发指南-MSU2系列可编程USB屏幕.pdf  # 官方开发指南
 │   ├── MSU2_原始字节码.bin        # 逆向字节码基准
-│   └── 版本记录.txt               # V1.8~V1.59 构建记录
+│   └── 版本记录.txt               # V1.8~V1.60 构建记录
 ├── original/
 │   └── MSU2_MINI_DemoV1.6(1).exe  # 最早原始程序
 ├── src/
-│   └── MSU2_MINI_DemoV1.26~V1.59_最终版.py  # 34 份可读源码
+│   └── MSU2_MINI_DemoV1.26~V1.60_最终版.py  # 35 份可读源码
 ├── releases/
-│   └── MSU2_MINI_DemoV1.26~V1.59_最终版.exe # 34 份 exe
+│   └── MSU2_MINI_DemoV1.26~V1.60_最终版.exe # 35 份 exe
 ├── tests/
 │   └── 最终版验证测试.py          # F1~F36 回归验证
 ├── tools/
@@ -250,4 +250,4 @@ MSU2_MINI_Demo_OpenSource/
 
 ---
 
-> **最后更新**：V1.59 · 2026-11-29
+> **最后更新**：V1.60 · 2026-11-29
