@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.54_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.55_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -116,8 +116,8 @@ sm_node = next(n for n in tree.body
                if isinstance(n, ast.FunctionDef) and n.name == 'MSN_Device_1_State_machine')
 sm_src = ast.get_source_segment(src, sm_node)
 sm_cnt = sm_src.count('if State_machine ==')
-report('F5 状态机 None==N 已修复(6处)',
-       'if None ==' not in src and sm_cnt == 6,
+report('F5 状态机 None==N 已修复(7处·含电子计时)',
+       'if None ==' not in src and sm_cnt == 7,
        f'状态机函数内比较 {sm_cnt} 处')
 
 # ---------- F6 两处线程目标替换 ----------
@@ -129,14 +129,14 @@ report('F6 两处截图线程已切换到 60fps 选屏循环',
 # ---------- F7-F10 新版界面交互逻辑 ----------
 # F7: 状态下拉包含 6 个指定状态名，确认按钮把选中项写入 State_machine
 state_names_ok = (
-    "STATE_NAMES = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册', '电子时钟', 'PC投屏']" in src
+    "STATE_NAMES = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册', '电子时钟', 'PC投屏', '电子计时']" in src
 )
 sm_node2 = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'UI_Page')
 ui_src = ast.get_source_segment(src, sm_node2)
 confirm_ok = ('UI_STATE_COMBO.current()' in ui_src
               and 'State_machine = sel' in ui_src
               and 'State_change = 1' in ui_src)
-report('F7 状态下拉6项 + 确认写入 State_machine', state_names_ok and confirm_ok,
+report('F7 状态下拉7项(含电子计时) + 确认写入 State_machine', state_names_ok and confirm_ok,
        f'names={state_names_ok}, confirm={confirm_ok}')
 
 # F8: 当前状态标签用【】包住状态名，且由主线程 after 轮询同步（非状态机线程）
@@ -147,15 +147,15 @@ report('F8 当前状态【】标识 + 主线程轮询同步', bracket_ok and pol
        f'bracket={bracket_ok}, poll={poll_ok}')
 
 # F9: 条件可用 —— 颜色滑杆仅状态2/4，屏显来源仅状态5
-cond_ok = ("color_state = 'normal' if cur in (2, 4) else 'disabled'" in ui_src
+cond_ok = ("color_state = 'normal' if cur in (2, 4, 6) else 'disabled'" in ui_src
            and "src_state = 'readonly' if cur == 5 else 'disabled'" in ui_src
            and "btn_state = 'normal' if cur == 5 else 'disabled'" in ui_src)
-report('F9 条件可用(自选色·时钟→滑杆/投屏→屏显来源)', cond_ok)
+report('F9 条件可用(自选色·时钟·计时→滑杆/投屏→屏显来源)', cond_ok)
 
 # F10: 设置按钮显隐烧写区 + 窗口高度适配
 set_ok = ('def _toggle_burn' in ui_src and 'UI_BURN_VISIBLE = not UI_BURN_VISIBLE' in ui_src
           and 'w.place_forget()' in ui_src and 'w.place(**w._msu2_place)' in ui_src)
-report('F10 设置按钮显隐烧写区 + 窗口高度适配', set_ok and ('Show_H = 600' in src or 'Show_H = 680' in src) and 'Show_W = 800' in src,
+report('F10 设置按钮显隐烧写区 + 窗口高度适配', set_ok and ('Show_H = 600' in src or 'Show_H = 680' in src or 'Show_H = 712' in src) and 'Show_W = 800' in src,
        f'toggle={set_ok}')
 
 # ---------- F11 全局名闭环 ----------
@@ -301,7 +301,7 @@ hms_ok = ('LCD_Photo_wb_MIX' in hms_src and
           'LCD_ASCII_32X64_MIX' in time_src)         # 不显示秒=原生32×64大字
 # 时钟色跟随 color_use；默认蓝(0,0,31)；状态2红/状态4蓝；选择器仅2/4可用
 color_ok = ('FC = color_use if color_use else BLUE' in time_src and
-            'cur in (2, 4)' in ui_src2 and
+            'cur in (2, 4, 6)' in ui_src2 and
             's1.set(31); s2.set(0); s3.set(0)' in ui_src2 and
             's1.set(0); s2.set(0); s3.set(31)' in ui_src2 and
             '_last_color_state' in src)
@@ -1332,6 +1332,102 @@ finally:
 report('F33 V1.54：超界PrintWindow优先/未超界WGC优先(PW失败回退)',
        f33_static and f33_behavior,
        f'静态={f33_static} 行为={f33_behavior}')
+
+# ---------- F34 V1.55: 电子计时状态机 ----------
+f34_static = (
+    "STATE_NAMES = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册', '电子时钟', 'PC投屏', '电子计时']" in src and
+    'if State_machine > 6:' in src and
+    'def timer_hms_to_sec(' in src and
+    'def timer_sec_to_hms(' in src and
+    'def timer_now_sec(' in src and
+    'def timer_start(' in src and
+    'def timer_pause(' in src and
+    'def timer_reset(' in src and
+    'def timer_set_countdown(' in src and
+    'def show_PC_timer(' in src and
+    'def _draw_timer_hms(' in src and
+    'LCD_Color_set(0, 0, 160, 80, BLACK)' in src and   # 黑底
+    'color_state = \'normal\' if cur in (2, 4, 6) else \'disabled\'' in src and
+    'if State_machine == 6:' in src and
+    'show_PC_timer()' in src and
+    "text='开始'" in src and "text='暂停'" in src and
+    "text='重置'" in src and "text='倒计时'" in src and
+    'TIMER_WIDGETS' in src and
+    "default_sec = 25 * 60 if on else 0" in src        # 倒计时默认 25:00
+)
+
+f34_behavior = False
+try:
+    import importlib.util as _ilu
+    _spec55 = _ilu.spec_from_file_location('msu255', FINAL)
+    _m55 = _ilu.module_from_spec(_spec55)
+    _saved_argv2 = sys.argv
+    sys.argv = [str(FINAL)]
+    _spec55.loader.exec_module(_m55)
+    sys.argv = _saved_argv2
+
+    T = _m55.TIMER_STATE
+    _real_mono = _m55.time.monotonic
+
+    # 1) 正计时：从 00:00:00 开始，流逝 65s -> 00:01:05
+    st = _m55.timer_start(0, 0, 0, False)
+    T['start_ts'] = _real_mono() - 65
+    up_sec = _m55.timer_now_sec()
+    h, m, s = _m55.timer_sec_to_hms(up_sec)
+    ok_up = (up_sec == 65 and (h, m, s) == (0, 1, 5) and T['mode'] == 'up')
+
+    # 2) 暂停：冻结当前值，再流逝也不变
+    _m55.timer_pause()
+    frozen = _m55.timer_now_sec()
+    T['start_ts'] = _real_mono() - 200
+    ok_pause = (not T['running'] and T['paused'] and
+                _m55.timer_now_sec() == frozen == 65)
+
+    # 3) 重置（正计时）-> 00:00:00
+    _m55.timer_reset()
+    ok_reset_up = (_m55.timer_now_sec() == 0 and not T['running'])
+
+    # 4) 倒计时：选中默认 25:00；从 00:00:10 开始流逝 4s -> 6s 剩余
+    hh, mm, ss = _m55.timer_set_countdown(True)
+    ok_default_25 = ((hh, mm, ss) == (0, 25, 0))
+    _m55.timer_start(0, 0, 10, True)
+    T['start_ts'] = _real_mono() - 4
+    down_sec = _m55.timer_now_sec()
+    ok_down = (down_sec == 6 and T['mode'] == 'down')
+
+    # 5) 倒计时到 0 自动停
+    T['start_ts'] = _real_mono() - 100
+    ok_down_zero = (_m55.timer_now_sec() == 0 and not T['running'])
+
+    # 6) 倒计时重置 -> 初始开始值(10s)
+    _m55.timer_reset()
+    ok_reset_down = (_m55.timer_now_sec() == 10)
+
+    # 7) 取消倒计时默认归 00:00:00
+    hh2, mm2, ss2 = _m55.timer_set_countdown(False)
+    ok_default_zero = ((hh2, mm2, ss2) == (0, 0, 0))
+
+    # 8) 24h 回绕 + 钳制
+    ok_wrap = (_m55.timer_sec_to_hms(24 * 3600 + 5) == (0, 0, 5) and
+               _m55.timer_hms_to_sec(99, 99, 99) == 23 * 3600 + 59 * 60 + 59)
+
+    f34_behavior = all([ok_up, ok_pause, ok_reset_up, ok_default_25, ok_down,
+                        ok_down_zero, ok_reset_down, ok_default_zero, ok_wrap])
+    if not f34_behavior:
+        print('  F34 子项: up=%s pause=%s rst_up=%s def25=%s down=%s dz=%s rst_dn=%s def0=%s wrap=%s' % (
+            ok_up, ok_pause, ok_reset_up, ok_default_25, ok_down,
+            ok_down_zero, ok_reset_down, ok_default_zero, ok_wrap))
+finally:
+    # 恢复计时状态，避免影响后续可能的模块复用
+    try:
+        _m55.TIMER_STATE.update(mode='up', running=False, paused=False,
+                                base_sec=0, start_ts=0.0, frozen_sec=0, initial_sec=0)
+    except Exception:
+        pass
+
+report('F34 V1.55：电子计时状态机(正计时/倒计时/暂停/重置/24h/黑底/只读联动)',
+       f34_static and f34_behavior,
+       f'静态={f34_static} 行为={f34_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

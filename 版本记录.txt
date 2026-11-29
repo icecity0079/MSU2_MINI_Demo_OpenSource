@@ -45,3 +45,4 @@ V1.51 | 2026-11-29 02:46:09 | 源=MSU2_MINI_DemoV1.51_最终版.py | 产物=MSU2
 V1.52 | 2026-11-29 02:58:37 | 源=MSU2_MINI_DemoV1.52_最终版.py | 产物=MSU2_MINI_DemoV1.52_最终版.exe
 V1.53 | 2026-11-29 03:18:10 | 源=MSU2_MINI_DemoV1.53_最终版.py | 产物=MSU2_MINI_DemoV1.53_最终版.exe
 V1.54 | 2026-11-29 03:27:21 | 源=MSU2_MINI_DemoV1.54_最终版.py | 产物=MSU2_MINI_DemoV1.54_最终版.exe
+V1.55 | 2026-11-29 15:08:37 | 源=MSU2_MINI_DemoV1.55_最终版.py | 产物=MSU2_MINI_DemoV1.55_最终版.exe
