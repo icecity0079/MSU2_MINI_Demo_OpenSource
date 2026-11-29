@@ -3023,3 +3023,44 @@ AttributeError: module 'ctypes.wintypes' has no attribute 'HCURSOR'
 验证补强：F35 静态新增 `wintypes.HCURSOR/LRESULT 不存在`、`wintypes.HANDLE`、宽度对齐等断言；行为新增「AST 提取 Windows 分支 + mock WINFUNCTYPE 执行结构体定义」，覆盖此前盲区。全量仍 35 PASS / 0 FAIL。
 
 > 教训：涉及 `if os.name == 'nt'` 的 Windows 专属代码，必须在测试里显式 mock 平台走一遍，否则 Linux 沙箱全绿也无法保证真机可启动。
+
+---
+
+## 第七十二章：V1.57 —— 托盘不出现的根因（CreateWindowW 参数错位）+ 时间选择器放宽
+
+### 72.1 问题
+
+1. 时间选择器输入框偏小，要放宽；
+2. V1.56a 隐藏界面后托盘区没有图标，无法验证恢复/退出。
+
+### 72.2 根因：`CreateWindowW` 少传一个参数
+
+V1.56 托盘代码：
+
+```python
+u.CreateWindowW('MSU2MiniTrayWnd', 'MSU2Tray', 0, 0, 0, 0, 0, 0, hinst, None)  # 仅 10 参
+```
+
+`CreateWindowW` 的 11 参签名是 `(lpClassName, lpWindowName, dwStyle, x, y, w, h, hWndParent, hMenu, hInstance, lpParam)`。原代码把 `hInstance(hinst)` 错放到了第 9 位 `hMenu`、漏掉 `lpParam`，**隐藏消息窗创建失败（返回 0）** → 没有窗口接收托盘回调 → `Shell_NotifyIconW(NIM_ADD)` 自然出不来图标。此前只设了 `restype` 没设 `argtypes`，ctypes 按默认规则传参，错位不易察觉。
+
+### 72.3 改造
+
+- **修参数 + 补 argtypes**：补第 9 个 `hMenu=0`，完整 11 参；给 `CreateWindowW`/`RegisterClassW`/`Shell_NotifyIconW` 全部声明 `argtypes` + `restype`，对齐 64 位指针。
+- **托盘状态机**：`_TRAY['status']` = `idle/starting/ready/failed`，每步（GetModuleHandle/RegisterClass/CreateWindow/NIM_ADD）都检查返回值并写 `%TEMP%/msu2_tray_diag.log`（windowed 无控制台，托盘线程又早于 UI 日志区就绪，落盘是唯一可靠诊断）。
+- **隐藏防呆**：`hide_ui_to_tray()` 在托盘 `status != 'ready'` 时**拒绝隐藏**并弹警告，避免"藏起来找不回"这个最坏结果。
+- **时间选择器放宽**：Spinbox 宽度 38→46、字体 9→11 号，冒号 11 号加粗，三个 spinner + 两个冒号恰好填满 M+130~M+288 的 160px，不与「开始」按钮重叠。
+
+### 72.4 验证
+
+- 回归 **36 PASS / 0 FAIL**（新增 F36：静态 12 项 + AST 精确校验 `CreateWindowW` 实参个数=11 + 行为 2 项）。
+- F36 行为：托盘 `failed` 时 `hide_ui_to_tray()` 返回 False 且不 `withdraw`、`ready` 时正常隐藏（测试里 mock `_is_windows()` 为 True 触发防呆分支）。
+- Wine/PyInstaller 打包成功。
+
+### 72.5 局限与真机排查
+
+- 若托盘仍不出现，请打开 `%TEMP%/msu2_tray_diag.log`，看卡在哪一步（CreateWindowW / Shell_NotifyIconW），把日志发我。
+- 防呆机制会让"托盘未就绪时点隐藏"弹警告并取消隐藏——这是刻意设计，宁可不隐藏也不能让用户丢失程序入口。
+- 时间选择器放大后占用 M+130~M+288，与设置行「投屏来源」列对齐不变。
+
+### 72.6 交付
+`MSU2_MINI_DemoV1.57_最终版.exe` / `.py`。

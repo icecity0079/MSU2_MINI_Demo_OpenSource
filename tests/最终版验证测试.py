@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.56_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.57_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1543,6 +1543,75 @@ except Exception as _e:
 report('F35 V1.56：界面列对齐+隐藏到托盘+二次退出确认',
        f35_static and f35_behavior,
        f'静态={f35_static} 行为={f35_behavior}')
+
+# ---------- F36 V1.57：托盘修复(CreateWindowW 11参)+防呆+时间选择器放宽 ----------
+f36_static = (
+    "def _tray_diag(msg):" in src and
+    "'status': 'idle'" in src and
+    "_TRAY['status'] = 'ready'" in src and
+    "u.CreateWindowW.argtypes = [" in src and
+    # CreateWindowW 调用必须是 11 个实参（关键 bug 修复）
+    "0, 0, hinst, None)          # V1.57: 11 参数完整" in src and
+    "_TRAY['status'] = 'ready'" in src and
+    "if st not in ('ready',):" in src and      # 隐藏前防呆
+    "messagebox.showwarning('无法隐藏界面'" in src and
+    # 时间选择器放宽
+    "_SPIN_FONT = ('Microsoft YaHei', 11)" in src and
+    "sp.place(x=x, y=_timer_y, width=46, height=28" in src and
+    "_sp_h = _spin(root, M + 130, 23)" in src and
+    "_sp_s = _spin(root, M + 242, 59)" in src
+)
+
+# AST 精确数 CreateWindowW 调用实参数量
+f36_argc_ok = False
+try:
+    import ast as _ast36
+    _t36 = _ast36.parse(src)
+    _calls36 = [n for n in _ast36.walk(_t36)
+                if isinstance(n, _ast36.Call) and
+                isinstance(n.func, _ast36.Attribute) and n.func.attr == 'CreateWindowW']
+    f36_argc_ok = (len(_calls36) == 1 and len(_calls36[0].args) == 11)
+except Exception as _e:
+    print('  F36 AST 实参检查异常: %s' % _e)
+
+f36_behavior = False
+try:
+    import importlib.util as _ilu2
+    _spec57 = _ilu2.spec_from_file_location('msu257', FINAL)
+    _m57 = _ilu2.module_from_spec(_spec57)
+    _spec57.loader.exec_module(_m57)
+
+    # mock Windows 平台，触发防呆分支（沙箱是 Linux）
+    _m57._is_windows = lambda: True
+    # 1) 托盘未就绪时拒绝隐藏（防呆，避免藏起来找不回）
+    _fake57 = _FakeRoot56()
+    _m57.UI_ROOT = _fake57
+    _old_st = _m57._TRAY.get('status')
+    _m57._TRAY['status'] = 'failed'
+    _m57._TRAY['error'] = '测试失败'
+    _old_ask57 = _m57.messagebox.showwarning
+    _warned = []
+    _m57.messagebox.showwarning = lambda *a, **k: _warned.append(a)
+    ok_refuse = (_m57.hide_ui_to_tray() is False and
+                 'withdraw' not in _fake57.calls and len(_warned) == 1)
+    # 2) 托盘 ready 时允许隐藏
+    _fake57b = _FakeRoot56()
+    _m57.UI_ROOT = _fake57b
+    _m57._TRAY['status'] = 'ready'
+    ok_allow = (_m57.hide_ui_to_tray() is True and 'withdraw' in _fake57b.calls)
+    _m57.messagebox.showwarning = _old_ask57
+    _m57._TRAY['status'] = _old_st
+    _m57.UI_ROOT = None
+
+    f36_behavior = ok_refuse and ok_allow
+    if not f36_behavior:
+        print('  F36 子项: refuse=%s allow=%s' % (ok_refuse, ok_allow))
+except Exception as _e:
+    print('  F36 行为异常: %s' % _e)
+
+report('F36 V1.57：托盘11参修复+隐藏防呆+时间选择器放宽',
+       f36_static and f36_argc_ok and f36_behavior,
+       f'静态={f36_static} 实参11={f36_argc_ok} 行为={f36_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
