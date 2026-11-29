@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.60_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.61_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1667,8 +1667,9 @@ f38_about = (
     "u.AppendMenuW(hmenu, _MF_STRING, _ID_ABOUT, '关于')" in src and
     'elif cmd == _ID_ABOUT:' in src and
     'ui_call(_tray_about_ui)' in src and
-    # 修改者署名必须出现在关于文案里
-    'MSU2 RE Builder' in src
+    # V1.61: 完善者署名 + 真实 GitHub 地址必须出现在关于文案里
+    '完善者：icecity0079' in src and
+    'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource' in src
 )
 # AST: 菜单恰好 3 项（恢复/关于/退出），AppendMenuW 调用 3 次
 f38_menu_argc_ok = False
@@ -1755,6 +1756,51 @@ except Exception as _e:
 report('F39 V1.60：托盘菜单改tkinter原生菜单(中文根治)',
        f39_static and f39_behavior,
        f'静态={f39_static} 行为={f39_behavior}')
+
+# ---------- F40 V1.61：投屏来源下拉展开高度翻倍（10 行 → 20 行） ----------
+f40_static = (
+    '_SOURCE_POPDOWN_ROWS = 20' in src and
+    "ttk::combobox::PopdownWindow" in src and
+    "_SOURCE_COMBO.tk.call(popdown + '.f.l', 'configure', '-height', rows)" in src and
+    '_SOURCE_COMBO.configure(postcommand=_set_source_popdown_height)' in src and
+    '    _set_source_popdown_height()\n' in src and
+    'def _set_source_popdown_height(rows=_SOURCE_POPDOWN_ROWS):' in src
+)
+# 行为：用假 Combobox 模拟 tk.call，验证设置目标为 popdown.f.l -height 20
+f40_behavior = False
+try:
+    _calls40 = []
+    class _FakeTk40:
+        def call(self, *a):
+            _calls40.append(a)
+            if a and a[0] == 'ttk::combobox::PopdownWindow':
+                return '.!combobox.popdown'
+            return ''
+    class _FakeCombo40:
+        tk = _FakeTk40()
+    # 从源码中取出函数体，注入假 _SOURCE_COMBO 后执行
+    _m = re.search(
+        r'    def _set_source_popdown_height\(rows=_SOURCE_POPDOWN_ROWS\):\n'
+        r'(?:        .*\n|            .*\n)+', src)
+    if _m:
+        _fn_src = 'def f(rows=20):\n' + '\n'.join(
+            line[4:] for line in _m.group(0).splitlines()[1:])
+        _ns = {'_SOURCE_COMBO': _FakeCombo40(), 'print': print}
+        exec(_fn_src, _ns)
+        _ns['f']()
+        f40_behavior = (
+            any(c[0] == 'ttk::combobox::PopdownWindow' for c in _calls40) and
+            any(c[:5] == ('.!combobox.popdown.f.l', 'configure', '-height', 20)
+                for c in _calls40)
+        )
+        if not f40_behavior:
+            print('  F40 子项: %s' % _calls40)
+except Exception as _e:
+    print('  F40 行为异常: %s' % _e)
+
+report('F40 V1.61：投屏来源下拉展开高度翻倍(10→20行)',
+       f40_static and f40_behavior,
+       f'静态={f40_static} 行为={f40_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

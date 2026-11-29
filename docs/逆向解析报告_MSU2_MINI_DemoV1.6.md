@@ -3228,3 +3228,46 @@ V1.59 已给 `AppendMenuW` 补齐 `argtypes`，真机反馈**托盘菜单文字�
 
 ### 75.6 交付
 `MSU2_MINI_DemoV1.60_最终版.exe` / `.py`。
+
+---
+
+## 第七十六章 V1.61：投屏来源下拉高度翻倍 + 完善者署名与开源地址
+
+### 76.1 需求与定位
+
+用户反馈「投屏来源」下拉展开后只能看到约 10 行，窗体一多需要反复滚动。定位到 `ttk.Combobox` 的 popdown 列表默认 `-height 10`，而 `Combobox(..., height=...)` 控制的是**输入框**高度，不是弹出列表高度——这是 tkinter 里最常见的误解。
+
+### 76.2 核心规则
+
+`ttk::combobox::PopdownWindow <combo>` 返回弹出窗口路径（实测形如 `.!combobox.popdown`），列表框位于 `<path>.f.l`。将其 `-height` 从 10 改为 20 即实现「长度扩大 1 倍」：
+
+```python
+_SOURCE_POPDOWN_ROWS = 20
+def _set_source_popdown_height(rows=_SOURCE_POPDOWN_ROWS):
+    popdown = _SOURCE_COMBO.tk.call('ttk::combobox::PopdownWindow', _SOURCE_COMBO)
+    _SOURCE_COMBO.tk.call(popdown + '.f.l', 'configure', '-height', rows)
+_SOURCE_COMBO.configure(postcommand=_set_source_popdown_height)
+_set_source_popdown_height()
+```
+
+`postcommand` 保证每次展开前重新应用，避免主题切换/控件重建把高度重置。
+
+### 76.3 证据
+
+- 沙箱 `xvfb-run` + 真实 tkinter 实测：`cget -height` 由 10 变为 20。
+- 静态回归 F40 校验上述 4 处代码契约；行为测试用假 `tk.call` 记录调用序列，断言目标为 `.!combobox.popdown.f.l` 且 `-height 20`。
+- `MSU2_MINI_DemoV1.61_最终版.exe` 解析 CArchive：**984 条目**，`_tcl_data` / `_tk_data` / `windows_capture` / `base_library.zip` 齐全，含 `MSU2_MINI_DemoV1.61_最终版` 脚本。
+
+### 76.4 开源信息与「完善者」
+
+- 源码 docstring 新增 `完善者: icecity0079` 与 `开源地址: https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource`。
+- `GITHUB_URL` 由占位地址改为真实仓库地址；「关于」对话框把「修改者」改为「完善者：icecity0079」，保留许可证与构建信息。
+- README / CHANGELOG / 版本记录 / 逆向报告同步 V1.61 与完善者说明。
+
+### 76.5 局限
+
+- GitHub 连接器当前授权只能读写已有仓库，创建仓库接口返回 `403 Resource not accessible by integration`；仓库需用户重新授权后再创建。代码与文档中的地址按约定仓库名写入，待仓库创建后即生效。
+- 沙箱无法验证真机下拉弹窗的视觉高度；F40 保证代码契约与 tk 调用正确，真机需确认展开后可见约 20 行。
+
+### 76.6 交付
+`MSU2_MINI_DemoV1.61_最终版.exe` / `.py`，回归 **40 PASS / 0 FAIL**。

@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](https://www.microsoft.com/)
-[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.60-orange.svg)](CHANGELOG.md)
+[![Versions](https://img.shields.io/badge/versions-V1.6%20%E2%86%92%20V1.61-orange.svg)](CHANGELOG.md)
 
 ---
 
@@ -13,13 +13,15 @@
 
 本项目是 **MSU2 系列可编程 USB 屏幕**上位机程序 `MSU2_MINI_DemoV1.6.exe` 的**逆向分析与功能重建成果**。
 
-起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **60 个版本**（V1.6 → V1.60）。
+起点是一个 PyInstaller 打包的闭源 exe。通过解包 CArchive/PYZ、提取 `marshal` 字节码、逐条 `dis` 反汇编，还原出完整的控制逻辑与串口协议，随后以 Python 3.11 + tkinter 重写为可读源码，并在真机反馈驱动下持续迭代 **61 个版本**（V1.6 → V1.61）。
 
 项目不是"照搬源码"，而是**功能等价重建 + 自主功能扩展**：
 
 - 协议层：等价还原串口帧格式、设备发现、MSN 元数据读取、Flash 烧写流程。
 - 应用层：从零设计 PC 投屏、PC 状态监控、底图设计器、电子时钟、窗体投屏与抗遮挡。
-- 工程层：自动版本构建、36 项回归验证、Wine/PyInstaller 交叉打包。
+- 工程层：自动版本构建、40 项回归验证、Wine/PyInstaller 交叉打包。
+
+**完善者**：[icecity0079](https://github.com/icecity0079) · 开源地址：<https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource>
 
 > ⚠️ **合规声明**：本仓库仅用于**学习、研究与个人合法设备使用**。原始 exe 与官方开发指南仅作**逆向对照存档**和**技术参考**，版权归原权利方所有。请勿用于破解授权、商业克隆或任何侵犯第三方知识产权的用途。使用者需确保对分析目标拥有合法权限。
 
@@ -107,9 +109,10 @@
 | 缩放隔离 | V1.52 | 按高度缩放严格只用于歌词，桌面/普通窗体一律按长宽比例 |
 | 屏幕外捕获 | V1.53~V1.54 | stale 复用+超界检测；V1.54 真机日志推翻 WGC 假设，改为超界时 PrintWindow 优先 |
 | 电子计时 | V1.55 | 新增状态6：正计时/倒计时/暂停/重置，黑底秒级显示+3色可调+非计时态只读 |
-| 托盘与退出 | V1.56~V1.60 | 界面列对齐、隐藏到托盘、二次确认；V1.57 防呆+时间选择器放宽；V1.58 CreateWindowExW(12参)；V1.59 托盘用任务栏exe图标+「关于」菜单(修改者/GitHub)+配置行宽度适配；V1.60 托盘菜单改tkinter原生菜单(中文根治) |
+| 托盘与退出 | V1.56~V1.61 | 界面列对齐、隐藏到托盘、二次确认；V1.57 防呆+时间选择器放宽；V1.58 CreateWindowExW(12参)；V1.59 托盘用任务栏exe图标+「关于」菜单+配置行宽度适配；V1.60 托盘菜单改tkinter原生菜单(中文根治)；V1.61 投屏来源下拉展开高度翻倍+「关于」标注完善者与开源地址 |
+| 投屏来源下拉 | V1.61 | popdown listbox 由默认 10 行改为 20 行，窗体多时无需反复滚动 |
 
-**60 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.60 的 35 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
+**61 个版本**全部保留源码与 exe：`src/` 存放 V1.26~V1.61 的 36 份可读源码，`releases/` 存放对应 exe。V1.8~V1.25 的构建记录见 `docs/版本记录.txt`，详细技术决策见 `docs/逆向解析报告_MSU2_MINI_DemoV1.6.md`。
 
 ---
 
@@ -117,7 +120,7 @@
 
 ### 4.1 直接运行（Windows）
 
-1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.60_最终版.exe`。
+1. 进入 `releases/`，选择最新版本 `MSU2_MINI_DemoV1.61_最终版.exe`。
 2. 双击运行，确保已安装 USB 屏幕驱动并插上设备。
 3. 选择显示状态（PC 投屏 / PC 状态 / 电子时钟等），点击"连接设备"。
 
@@ -126,7 +129,7 @@
 ```bash
 # Windows，Python 3.11+
 pip install pyserial pillow numpy mss dxcam psutil pyautogui
-python MSU2_MINI_DemoV1.60_最终版.py
+python MSU2_MINI_DemoV1.61_最终版.py
 ```
 
 ### 4.3 回归验证
@@ -136,7 +139,7 @@ cd tests
 python 最终版验证测试.py
 ```
 
-当前共 **36 项测试（F1~F36）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡与 WGC 状态机。
+当前共 **40 项测试（F1~F40）**，覆盖协议等价、UI、状态机、字体、时钟布局、投屏源、抗遮挡、WGC 状态机、托盘菜单与下拉高度。
 
 ### 4.4 自动构建新版本
 
@@ -161,15 +164,15 @@ MSU2_MINI_Demo_OpenSource/
 │   ├── 逆向解析报告_MSU2_MINI_DemoV1.6.md   # 61 章开发文档（核心）
 │   ├── 使用及开发指南-MSU2系列可编程USB屏幕.pdf  # 官方开发指南
 │   ├── MSU2_原始字节码.bin        # 逆向字节码基准
-│   └── 版本记录.txt               # V1.8~V1.60 构建记录
+│   └── 版本记录.txt               # V1.8~V1.61 构建记录
 ├── original/
 │   └── MSU2_MINI_DemoV1.6(1).exe  # 最早原始程序
 ├── src/
-│   └── MSU2_MINI_DemoV1.26~V1.60_最终版.py  # 35 份可读源码
+│   └── MSU2_MINI_DemoV1.26~V1.61_最终版.py  # 36 份可读源码
 ├── releases/
-│   └── MSU2_MINI_DemoV1.26~V1.60_最终版.exe # 35 份 exe
+│   └── MSU2_MINI_DemoV1.26~V1.61_最终版.exe # 36 份 exe
 ├── tests/
-│   └── 最终版验证测试.py          # F1~F36 回归验证
+│   └── 最终版验证测试.py          # F1~F40 回归验证
 ├── tools/
 │   └── build_auto_version.py      # 自动版本构建
 └── assets/
@@ -209,7 +212,7 @@ MSU2_MINI_Demo_OpenSource/
 
 ## 七、验证体系
 
-`tests/最终版验证测试.py` 的 36 项测试：
+`tests/最终版验证测试.py` 的 40 项测试：
 
 | 编号 | 覆盖内容 |
 |---|---|
@@ -236,6 +239,10 @@ MSU2_MINI_Demo_OpenSource/
 | F34 | 电子计时状态机（正计时/倒计时/暂停/重置/24h/黑底/只读联动） |
 | F35 | 界面列对齐+隐藏到托盘(恢复/退出)+二次退出确认 |
 | F36 | 托盘11参修复+隐藏防呆+时间选择器放宽 |
+| F37 | CreateWindowExW 真机修复（12参）+ 时间字号调小 |
+| F38 | 任务栏图标 + 关于菜单（完善者/GitHub）+ 配置行宽度适配 |
+| F39 | 托盘菜单改 tkinter 原生菜单（中文显示根治） |
+| F40 | 投屏来源下拉展开高度翻倍（10→20 行） |
 
 > ⚠️ WGC 真机行为需 Windows 10 1903+ / Windows 11 实测；沙箱环境（Wine）无法验证 GPU 捕获与分层窗 alpha，仅做 mock 状态机与合成逻辑验证。
 
@@ -247,7 +254,8 @@ MSU2_MINI_Demo_OpenSource/
 - **原始程序与官方文档**：版权归原权利方所有，仅作逆向学习与对照存档。
 - **技术参考**：官方《使用及开发指南-MSU2系列可编程USB屏幕》。
 - **逆向方法论**：借鉴 [REA (Reverse Engineer Anything)](https://github.com/morluto/rea) 的证据化分析思路。
+- **完善者**：[icecity0079](https://github.com/icecity0079)，负责 V1.61 的下拉高度扩展、开源发布与「关于」信息完善。
 
 ---
 
-> **最后更新**：V1.60 · 2026-11-29
+> **最后更新**：V1.61 · 2026-11-29

@@ -116,7 +116,10 @@ def main(dry_run: bool) -> int:
     # 4) 让回归测试指向最新源码
     if VERIFY.exists():
         vtext = VERIFY.read_text(encoding='utf-8')
-        vtext = re.sub(r'MSU2_MINI_DemoV[\d.]*_最终版\.py', src_new.name, vtext)
+        # 只改 FINAL 指向；F36 等历史测试仍要读 V1.57 源码，不能被一起替换。
+        vtext = re.sub(
+            r"(FINAL = BASE / ')MSU2_MINI_DemoV[\d.]*_最终版\.py(')",
+            lambda m: m.group(1) + src_new.name + m.group(2), vtext, count=1)
         VERIFY.write_text(vtext, encoding='utf-8')
         print('[测试 ] 验证脚本已指向最新源码')
 

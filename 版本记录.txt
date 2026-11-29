@@ -52,3 +52,4 @@ V1.57 | 2026-11-29 16:12:01 | 源=MSU2_MINI_DemoV1.57_最终版.py | 产物=MSU2
 V1.58 | 2026-11-29 16:28:35 | 源=MSU2_MINI_DemoV1.58_最终版.py | 产物=MSU2_MINI_DemoV1.58_最终版.exe | 托盘改用CreateWindowExW(12参,CreateWindowW非导出函数)+时间字号9+F36历史测试隔离
 V1.59 | 2026-11-29 16:56:28 | 源=MSU2_MINI_DemoV1.59_最终版.py | 产物=MSU2_MINI_DemoV1.59_最终版.exe | 托盘用任务栏exe图标+关于菜单(修改者/GitHub)+配置行宽度适配+嵌入ico+F38
 V1.60 | 2026-11-29 17:06:47 | 源=MSU2_MINI_DemoV1.60_最终版.py | 产物=MSU2_MINI_DemoV1.60_最终版.exe | 托盘菜单改tkinter原生菜单(中文显示根治,Win32菜单降为后备)+F39
+V1.61 | 2026-11-29 17:28:17 | 源=MSU2_MINI_DemoV1.61_最终版.py | 产物=MSU2_MINI_DemoV1.61_最终版.exe
