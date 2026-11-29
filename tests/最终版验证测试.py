@@ -25,8 +25,20 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.61_最终版.py'
-RAW = BASE / 'MSU2_原始字节码.bin'
+# 兼容两种目录布局：
+#   1) 平铺工作区：源码/字节码与测试同级（/workspace）
+#   2) 仓库分层：测试在 tests/，源码在 ../src/，字节码在 ../docs/
+# 找到第一个真实存在的路径即可，保证从任意布局都能独立运行。
+def _pick(*candidates):
+    for p in candidates:
+        if p.exists():
+            return p
+    return candidates[0]
+
+FINAL = _pick(BASE / 'MSU2_MINI_DemoV1.61_最终版.py',
+              BASE.parent / 'src' / 'MSU2_MINI_DemoV1.61_最终版.py')
+RAW = _pick(BASE / 'MSU2_原始字节码.bin',
+            BASE.parent / 'docs' / 'MSU2_原始字节码.bin')
 
 PASS, FAIL = [], []
 def report(name, ok, detail=''):
@@ -1549,7 +1561,8 @@ report('F35 V1.56：界面列对齐+隐藏到托盘+二次退出确认',
 # 不能拿 V1.58 的 src 去校验（V1.58 已改用 CreateWindowExW 12 参，见 F37）。
 _src57_root = BASE / 'MSU2_MINI_DemoV1.57_最终版.py'
 _src57_repo = BASE / 'MSU2_MINI_Demo_OpenSource' / 'src' / 'MSU2_MINI_DemoV1.57_最终版.py'
-src57 = (_src57_root if _src57_root.exists() else _src57_repo).read_text(encoding='utf-8')
+_src57_src = BASE.parent / 'src' / 'MSU2_MINI_DemoV1.57_最终版.py'
+src57 = _pick(_src57_root, _src57_repo, _src57_src).read_text(encoding='utf-8')
 f36_static = (
     "def _tray_diag(msg):" in src57 and
     "'status': 'idle'" in src57 and
