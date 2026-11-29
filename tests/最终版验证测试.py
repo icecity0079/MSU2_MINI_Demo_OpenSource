@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
-FINAL = BASE / 'MSU2_MINI_DemoV1.57_最终版.py'
+FINAL = BASE / 'MSU2_MINI_DemoV1.58_最终版.py'
 RAW = BASE / 'MSU2_原始字节码.bin'
 
 PASS, FAIL = [], []
@@ -1545,28 +1545,31 @@ report('F35 V1.56：界面列对齐+隐藏到托盘+二次退出确认',
        f'静态={f35_static} 行为={f35_behavior}')
 
 # ---------- F36 V1.57：托盘修复(CreateWindowW 11参)+防呆+时间选择器放宽 ----------
+# F36 是 V1.57 的历史回归测试：静态/AST 断言必须读取 V1.57 源码本身，
+# 不能拿 V1.58 的 src 去校验（V1.58 已改用 CreateWindowExW 12 参，见 F37）。
+src57 = (BASE / 'MSU2_MINI_DemoV1.57_最终版.py').read_text(encoding='utf-8')
 f36_static = (
-    "def _tray_diag(msg):" in src and
-    "'status': 'idle'" in src and
-    "_TRAY['status'] = 'ready'" in src and
-    "u.CreateWindowW.argtypes = [" in src and
-    # CreateWindowW 调用必须是 11 个实参（关键 bug 修复）
-    "0, 0, hinst, None)          # V1.57: 11 参数完整" in src and
-    "_TRAY['status'] = 'ready'" in src and
-    "if st not in ('ready',):" in src and      # 隐藏前防呆
-    "messagebox.showwarning('无法隐藏界面'" in src and
+    "def _tray_diag(msg):" in src57 and
+    "'status': 'idle'" in src57 and
+    "_TRAY['status'] = 'ready'" in src57 and
+    "u.CreateWindowW.argtypes = [" in src57 and
+    # CreateWindowW 调用必须是 11 个实参（V1.57 历史 bug 修复）
+    "0, 0, hinst, None)          # V1.57: 11 参数完整" in src57 and
+    "_TRAY['status'] = 'ready'" in src57 and
+    "if st not in ('ready',):" in src57 and      # 隐藏前防呆
+    "messagebox.showwarning('无法隐藏界面'" in src57 and
     # 时间选择器放宽
-    "_SPIN_FONT = ('Microsoft YaHei', 11)" in src and
-    "sp.place(x=x, y=_timer_y, width=46, height=28" in src and
-    "_sp_h = _spin(root, M + 130, 23)" in src and
-    "_sp_s = _spin(root, M + 242, 59)" in src
+    "_SPIN_FONT = ('Microsoft YaHei', 11)" in src57 and
+    "sp.place(x=x, y=_timer_y, width=46, height=28" in src57 and
+    "_sp_h = _spin(root, M + 130, 23)" in src57 and
+    "_sp_s = _spin(root, M + 242, 59)" in src57
 )
 
-# AST 精确数 CreateWindowW 调用实参数量
+# AST 精确数 V1.57 中 CreateWindowW 调用实参数量
 f36_argc_ok = False
 try:
     import ast as _ast36
-    _t36 = _ast36.parse(src)
+    _t36 = _ast36.parse(src57)
     _calls36 = [n for n in _ast36.walk(_t36)
                 if isinstance(n, _ast36.Call) and
                 isinstance(n.func, _ast36.Attribute) and n.func.attr == 'CreateWindowW']
@@ -1612,6 +1615,36 @@ except Exception as _e:
 report('F36 V1.57：托盘11参修复+隐藏防呆+时间选择器放宽',
        f36_static and f36_argc_ok and f36_behavior,
        f'静态={f36_static} 实参11={f36_argc_ok} 行为={f36_behavior}')
+
+# ---------- F37 V1.58：CreateWindowExW 真机修复 + 字号调小 ----------
+f37_static = (
+    'u.CreateWindowExW.restype = wintypes.HWND' in src and
+    'u.CreateWindowExW.argtypes = [' in src and
+    'hwnd = u.CreateWindowExW(' in src and
+    "CreateWindowExW 12 参数完整" in src and
+    "function 'CreateWindowW' not found" in src and   # 记录真机日志证据
+    "_SPIN_FONT = ('Microsoft YaHei', 9)" in src and
+    "_COLON_FONT = ('Microsoft YaHei', 9, 'bold')" in src and
+    # 旧字号 11 必须已从源码移除
+    "_SPIN_FONT = ('Microsoft YaHei', 11)" not in src
+)
+
+# AST 精确数 CreateWindowExW 调用实参数量 = 12
+f37_argc_ok = False
+try:
+    import ast as _ast37
+    _t37 = _ast37.parse(src)
+    _calls37 = [n for n in _ast37.walk(_t37)
+                if isinstance(n, _ast37.Call) and
+                isinstance(n.func, _ast37.Attribute) and n.func.attr == 'CreateWindowExW']
+    # 恰好 1 处调用，12 个实参
+    f37_argc_ok = (len(_calls37) == 1 and len(_calls37[0].args) == 12)
+except Exception as _e:
+    print('  F37 AST 实参检查异常: %s' % _e)
+
+report('F37 V1.58：CreateWindowExW真机修复(12参)+时间字号调小',
+       f37_static and f37_argc_ok,
+       f'静态={f37_static} 实参12={f37_argc_ok}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

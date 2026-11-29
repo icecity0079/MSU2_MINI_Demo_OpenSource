@@ -43,3 +43,10 @@ V1.49 | 2026-11-29 02:18:20 | 源=MSU2_MINI_DemoV1.49_最终版.py | 产物=MSU2
 V1.50 | 2026-11-29 02:33:20 | 源=MSU2_MINI_DemoV1.50_最终版.py | 产物=MSU2_MINI_DemoV1.50_最终版.exe
 V1.51 | 2026-11-29 02:46:09 | 源=MSU2_MINI_DemoV1.51_最终版.py | 产物=MSU2_MINI_DemoV1.51_最终版.exe
 V1.52 | 2026-11-29 02:58:37 | 源=MSU2_MINI_DemoV1.52_最终版.py | 产物=MSU2_MINI_DemoV1.52_最终版.exe
+V1.53 | 2026-11-29 03:18:10 | 源=MSU2_MINI_DemoV1.53_最终版.py | 产物=MSU2_MINI_DemoV1.53_最终版.exe
+V1.54 | 2026-11-29 03:27:21 | 源=MSU2_MINI_DemoV1.54_最终版.py | 产物=MSU2_MINI_DemoV1.54_最终版.exe
+V1.55 | 2026-11-29 15:08:37 | 源=MSU2_MINI_DemoV1.55_最终版.py | 产物=MSU2_MINI_DemoV1.55_最终版.exe
+V1.56 | 2026-11-29 15:44:56 | 源=MSU2_MINI_DemoV1.56_最终版.py | 产物=MSU2_MINI_DemoV1.56_最终版.exe
+V1.56a | 2026-11-29 15:57:23 | 修复 ctypes.wintypes 缺 HCURSOR/LRESULT 导致的启动崩溃 + 计时行宽度对齐
+V1.57 | 2026-11-29 16:12:01 | 源=MSU2_MINI_DemoV1.57_最终版.py | 产物=MSU2_MINI_DemoV1.57_最终版.exe
+V1.58 | 2026-11-29 16:28:35 | 源=MSU2_MINI_DemoV1.58_最终版.py | 产物=MSU2_MINI_DemoV1.58_最终版.exe | 托盘改用CreateWindowExW(12参,CreateWindowW非导出函数)+时间字号9+F36历史测试隔离

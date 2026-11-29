@@ -3064,3 +3064,74 @@ u.CreateWindowW('MSU2MiniTrayWnd', 'MSU2Tray', 0, 0, 0, 0, 0, 0, hinst, None)  #
 
 ### 72.6 交付
 `MSU2_MINI_DemoV1.57_最终版.exe` / `.py`。
+
+---
+
+## 第七十三章：V1.58 —— 托盘图标真机修复（CreateWindowW 根本不是导出函数）+ 时间字号调小
+
+### 73.1 问题
+
+1. V1.57 部署真机后，点「隐藏界面」托盘区**仍没有图标**；
+2. 时间选择器即使放宽到 width=46，字号 11 下 `00` 仍显示不全。
+
+### 73.2 决定性证据：真机托盘诊断日志
+
+用户打开 `%TEMP%/msu2_tray_diag.log`（windowed 程序无控制台，这是唯一可靠诊断渠道），内容为：
+
+```text
+16:17:03 [托盘诊断] 线程启动 status=starting
+16:17:03 [托盘诊断] 线程异常 AttributeError: function 'CreateWindowW' not found
+```
+
+这条报错推翻了 V1.57 的根因判断。V1.57 以为问题是「`CreateWindowW` 少传一个参数」，补成 11 参后源码语法/静态都对了，但真机 `ctypes` 抛的是 **`function 'CreateWindowW' not found`**——不是参数错位，是**函数根本不存在**。
+
+### 73.3 根因：`CreateWindowW` 是 C 宏，不是 DLL 导出符号
+
+Windows API 里 `CreateWindowW` 只是 `winuser.h` 中的宏：
+
+```c
+#define CreateWindowW(lpClassName, lpWindowName, dwStyle, x, y, w, h, hwndParent, hMenu, hInstance, lpParam) \
+    CreateWindowExW(0, lpClassName, lpWindowName, dwStyle, x, y, w, h, hwndParent, hMenu, hInstance, lpParam)
+```
+
+`user32.dll` 的导出表里**只有 `CreateWindowExW`，没有 `CreateWindowW`**。所以 `getattr(user32, 'CreateWindowW')` 在 ctypes 下必然抛 `AttributeError`。V1.57 的 11 参"修复"是在一个不存在的函数上做参数对齐——方向错了。
+
+这也是 Linux 沙箱回归的第二个盲区：F36 只做静态字符串断言 + mock 平台的防呆行为测试，从未真正调用 Windows API，因此无法发现「函数不存在」。
+
+### 73.4 改造
+
+- **改用 `CreateWindowExW`**（12 参，首参 `dwExStyle=0`）：
+  ```python
+  u.CreateWindowExW.restype = wintypes.HWND
+  u.CreateWindowExW.argtypes = [
+      wintypes.DWORD,
+      wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+      wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+  ]
+  hwnd = u.CreateWindowExW(
+      0,
+      'MSU2MiniTrayWnd', 'MSU2Tray', 0,
+      0, 0, 0, 0,
+      0, 0, hinst, None)
+  ```
+  诊断日志、失败分支的错误文案同步改为 `CreateWindowExW`，便于真机后续排查。
+- **时间字号调小**：`_SPIN_FONT` / `_COLON_FONT` 从 11 → 9 号（宽度保留 V1.57 放宽后的 46），让 `00`/冒号在有限宽度内完整显示。
+- **修正注释笔误**：托盘 64 位句柄加固的注释版本标记 `V1.58a` → `V1.56a`（该加固实际在 V1.56a 引入）。
+
+### 73.5 验证
+
+- 回归 **37 PASS / 0 FAIL**。新增 F37：`CreateWindowExW` 的 `restype/argtypes/12 参调用`静态断言 + AST 精确校验调用实参个数=12 + 字号 9；同时断言真机日志证据串 `function 'CreateWindowW' not found` 已写入源码注释。
+- 修正历史测试 F36：它是 V1.57 的回归断言，此前错误地拿 V1.58 的 `src` 校验 `CreateWindowW` 11 参，导致与 V1.58 冲突。现改为读取 `MSU2_MINI_DemoV1.57_最终版.py` 历史源码做静态/AST 校验，行为项（隐藏防呆）仍用 V1.58 最终版执行——各版本测试各司其职，不互相阻塞。
+- Wine/PyInstaller 打包成功；exe 校验：含 `CreateWindowExW`、无 `CreateWindowW`、含 `windows_capture`、含 `V1.58` 无 `V1.57` 旧串。
+
+### 73.6 局限与真机排查
+
+- 沙箱是 Linux，`if _is_windows():` 的托盘分支仍无法真执行，F37 只保证「调用的是存在的导出函数 + 参数个数正确」，**不能替代真机验证图标是否弹出**。
+- 若真机托盘仍不出现，继续看 `%TEMP%/msu2_tray_diag.log`：现在每步（GetModuleHandleW / RegisterClassW / CreateWindowExW / Shell_NotifyIconW）都落盘，能精确定位卡在哪一步及 `GetLastError`。
+- 另一个潜在坑：`RegisterClassW` 返回 0 可能是「类已存在」(ERROR_CLASS_ALREADY_EXISTS=1410)，代码已按非失败处理，仍可继续 `CreateWindowExW`。
+
+### 73.7 交付
+`MSU2_MINI_DemoV1.58_最终版.exe` / `.py`。
+
+> 打包工程性备注：PyInstaller 6.x 的 `hook-_tkinter` 依赖隔离子进程里 `tkinter.Tcl().eval("info library")` 定位 tcl/tk 数据。若打包时发现 exe 的 CArchive 条目数从 ~984 骤降到 ~58、缺失 `_tcl_data`/`_tk_data`/`_tkinter.pyd`，说明该 hook 未触发（通常是 Wine 环境 `TCL_LIBRARY` 定位异常），产出的 exe 会启动即崩。打包后应核对 CArchive 条目数与 tcl/tk 关键条目，不能只看 PyInstaller 返回的 exit code。
