@@ -1547,7 +1547,9 @@ report('F35 V1.56：界面列对齐+隐藏到托盘+二次退出确认',
 # ---------- F36 V1.57：托盘修复(CreateWindowW 11参)+防呆+时间选择器放宽 ----------
 # F36 是 V1.57 的历史回归测试：静态/AST 断言必须读取 V1.57 源码本身，
 # 不能拿 V1.58 的 src 去校验（V1.58 已改用 CreateWindowExW 12 参，见 F37）。
-src57 = (BASE / 'MSU2_MINI_DemoV1.57_最终版.py').read_text(encoding='utf-8')
+_src57_root = BASE / 'MSU2_MINI_DemoV1.57_最终版.py'
+_src57_repo = BASE / 'MSU2_MINI_Demo_OpenSource' / 'src' / 'MSU2_MINI_DemoV1.57_最终版.py'
+src57 = (_src57_root if _src57_root.exists() else _src57_repo).read_text(encoding='utf-8')
 f36_static = (
     "def _tray_diag(msg):" in src57 and
     "'status': 'idle'" in src57 and
