@@ -316,13 +316,16 @@ if _is_windows():
             ('cbWndExtra', ctypes.c_int),
             ('hInstance', wintypes.HINSTANCE),
             ('hIcon', wintypes.HICON),
-            ('hCursor', wintypes.HCURSOR),
+            # V1.56a: ctypes.wintypes 在 Windows Python 3.11 无 HCURSOR，
+            # 用 HANDLE(c_void_p) 等价替代，避免模块加载即 AttributeError
+            ('hCursor', wintypes.HANDLE),
             ('hbrBackground', wintypes.HBRUSH),
             ('lpszMenuName', wintypes.LPCWSTR),
             ('lpszClassName', wintypes.LPCWSTR),
         ]
 
-    _WNDPROC = ctypes.WINFUNCTYPE(wintypes.LRESULT, wintypes.HWND,
+    # V1.56a: wintypes 同样无 LRESULT，Windows LRESULT = LONG_PTR = 有符号指针宽
+    _WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND,
                                   wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
 
@@ -350,6 +353,7 @@ def _tray_show_menu(hwnd):
     """在托盘线程弹出右键菜单：恢复 / 退出。"""
     try:
         u = ctypes.windll.user32
+        u.CreatePopupMenu.restype = wintypes.HMENU     # 64 位句柄不可截断
         hmenu = u.CreatePopupMenu()
         u.AppendMenuW(hmenu, _MF_STRING, _ID_RESTORE, '恢复')
         u.AppendMenuW(hmenu, _MF_STRING, _ID_EXIT, '退出')
@@ -369,6 +373,15 @@ def _tray_thread_main():
         u = ctypes.windll.user32
         k = ctypes.windll.kernel32
         shell = ctypes.windll.shell32
+        # V1.56a: 64 位 Windows 上 ctypes 默认把返回值当 32 位 int，
+        # HWND/HICON/HMENU/HINSTANCE 都是指针，必须显式声明 restype 否则截断。
+        k.GetModuleHandleW.restype = wintypes.HINSTANCE
+        k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        u.CreateWindowW.restype = wintypes.HWND
+        u.LoadIconW.restype = wintypes.HICON
+        u.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+        u.CreatePopupMenu.restype = wintypes.HMENU
         hinst = k.GetModuleHandleW(None)
 
         _keep = {}   # 保持 WNDPROC 引用，防止被 GC
@@ -3994,16 +4007,17 @@ def UI_Page():
         tk.Button(root, text='暂停', command=_on_timer_pause, **ACT_BTN),
         tk.Button(root, text='重置', command=_on_timer_reset, **ACT_BTN),
     ]
-    # V1.56 列对齐（与设置行上下对照）：
-    #   开始↔投屏下拉(M+290)  倒计时↔抗遮挡(M+450)  暂停↔歌词黑底(M+542)  重置↔刷新(RIGHT_BTN_X)
+    # V1.56a 列对齐（与设置行「起点 AND 宽度」完全重合，上下边界对齐）：
+    #   标签↔设置(M,120)  时间选择器↔投屏来源标签区(M+130)  开始↔投屏下拉(M+290,150)
+    #   倒计时↔抗遮挡(M+450,88)  暂停↔歌词黑底(M+542,100)  重置↔刷新(RIGHT_BTN_X,110)
     # 需求顺序仍为：时间选择器 → 开始 → 倒计时复选框 → 暂停 → 重置
-    _timer_btns[0].place(x=M + 290, y=_timer_y, width=76, height=28, anchor='w')      # 开始
-    _timer_btns[1].place(x=M + 542, y=_timer_y, width=76, height=28, anchor='w')      # 暂停
-    _timer_btns[2].place(x=RIGHT_BTN_X, y=_timer_y, width=110, height=28, anchor='w') # 重置
+    _timer_btns[0].place(x=M + 290, y=_timer_y, width=150, height=28, anchor='w')     # 开始 ↔ 投屏下拉
+    _timer_btns[1].place(x=M + 542, y=_timer_y, width=100, height=28, anchor='w')     # 暂停 ↔ 歌词黑底
+    _timer_btns[2].place(x=RIGHT_BTN_X, y=_timer_y, width=110, height=28, anchor='w') # 重置 ↔ 刷新
     _count_cb = tk.Checkbutton(root, text='倒计时', variable=_COUNT_VAR,
                                command=_on_timer_countdown, font=FONT, bg='#F4F5F7',
                                activebackground='#F4F5F7', anchor='w')
-    _count_cb.place(x=M + 450, y=_timer_y, width=88, height=28, anchor='w')          # 倒计时
+    _count_cb.place(x=M + 450, y=_timer_y, width=88, height=28, anchor='w')           # 倒计时 ↔ 抗遮挡
 
     # 计时控件（供 _sync_ui 按状态只读联动）
     TIMER_WIDGETS = [_sp_h, _sp_m, _sp_s] + _timer_btns + [_count_cb]

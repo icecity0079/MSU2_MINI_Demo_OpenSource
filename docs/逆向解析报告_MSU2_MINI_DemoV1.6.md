@@ -3002,3 +3002,24 @@ if anti_occlusion:
 `MSU2_MINI_DemoV1.56_最终版.exe` / `.py`。
 
 > 真机验证要点：点「隐藏界面」→ 窗口从任务栏消失、托盘出现图标；点托盘图标 → 弹「恢复/退出」；点恢复窗口回来；点窗口 X 或托盘退出 → 弹二次确认，点否继续、点是退出且托盘图标消失。
+
+### 71.6 V1.56a 真机崩溃修复（同版本重打包）
+
+真机启动即崩溃：
+
+```text
+AttributeError: module 'ctypes.wintypes' has no attribute 'HCURSOR'
+```
+
+根因：`ctypes.wintypes` 在 Windows Python 3.11 **没有 `HCURSOR`，也没有 `LRESULT`**（已在本机逐属性验证：HICON/HWND/HINSTANCE/HMENU/WPARAM/LPARAM 有，HCURSOR/LRESULT 无）。沙箱是 Linux，`if _is_windows():` 分支根本不执行，所以 35 项回归全绿也没能覆盖这条路径——这是**跨平台条件分支的测试盲区**。
+
+修复：
+- `_WNDCLASSW.hCursor`：`wintypes.HCURSOR` → `wintypes.HANDLE`（等价 c_void_p）；
+- `_WNDPROC` 返回类型：`wintypes.LRESULT` → `ctypes.c_ssize_t`（LRESULT=LONG_PTR）；
+- 64 位句柄截断加固：给 `GetModuleHandleW`/`CreateWindowW`/`LoadIconW`/`CreatePopupMenu`/`DefWindowProcW` 显式设 `restype`，避免 HWND/HICON 指针被 ctypes 默认 32 位 int 截断导致托盘图标静默失效。
+
+同时按用户要求把计时行**宽度也对齐设置行**（此前只对齐起点）：开始↔投屏下拉 width 76→150、暂停↔歌词黑底 width 76→100，使两行控件边界完全重合。
+
+验证补强：F35 静态新增 `wintypes.HCURSOR/LRESULT 不存在`、`wintypes.HANDLE`、宽度对齐等断言；行为新增「AST 提取 Windows 分支 + mock WINFUNCTYPE 执行结构体定义」，覆盖此前盲区。全量仍 35 PASS / 0 FAIL。
+
+> 教训：涉及 `if os.name == 'nt'` 的 Windows 专属代码，必须在测试里显式 mock 平台走一遍，否则 Linux 沙箱全绿也无法保证真机可启动。

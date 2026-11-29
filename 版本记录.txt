@@ -47,3 +47,4 @@ V1.53 | 2026-11-29 03:18:10 | 源=MSU2_MINI_DemoV1.53_最终版.py | 产物=MSU2
 V1.54 | 2026-11-29 03:27:21 | 源=MSU2_MINI_DemoV1.54_最终版.py | 产物=MSU2_MINI_DemoV1.54_最终版.exe
 V1.55 | 2026-11-29 15:08:37 | 源=MSU2_MINI_DemoV1.55_最终版.py | 产物=MSU2_MINI_DemoV1.55_最终版.exe
 V1.56 | 2026-11-29 15:44:56 | 源=MSU2_MINI_DemoV1.56_最终版.py | 产物=MSU2_MINI_DemoV1.56_最终版.exe
+V1.56a | 2026-11-29 15:57:23 | 修复 ctypes.wintypes 缺 HCURSOR/LRESULT 导致的启动崩溃 + 计时行宽度对齐

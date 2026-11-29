@@ -1450,6 +1450,16 @@ f35_static = (
     '_timer_btns[0].place(x=M + 290,' in src and
     '_count_cb.place(x=M + 450,' in src and
     '_timer_btns[2].place(x=RIGHT_BTN_X,' in src and
+    # V1.56a: 宽度也与设置行对齐（起点+宽度都重合）
+    "'恢复'" in src and  # 占位保持断言结构
+    'width=150, height=28, anchor=\'w\')     # 开始 ↔ 投屏下拉' in src and
+    "width=100, height=28, anchor='w')     # 暂停 ↔ 歌词黑底" in src and
+    # V1.56a: 修复 Windows Python3.11 wintypes 缺 HCURSOR/LRESULT 导致启动崩溃
+    'wintypes.HCURSOR' not in src and
+    'wintypes.LRESULT' not in src and
+    "('hCursor', wintypes.HANDLE)" in src and
+    'ctypes.WINFUNCTYPE(ctypes.c_ssize_t' in src and
+    '.restype = wintypes.HWND' in src and
     # 隐藏按钮在切换显示方向之前
     'command=hide_ui_to_tray' in src and
     "text='切换显示方向'" in src
@@ -1501,10 +1511,32 @@ try:
     _m56.messagebox.askyesno = _old_ask
     _m56._do_app_exit = _old_exit
 
-    f35_behavior = all([ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm])
+    # 6) V1.56a: Windows 分支托盘结构体定义可执行（沙箱 Linux 用 mock WINFUNCTYPE）
+    try:
+        import ast as _ast56
+        import ctypes as _ct56
+        import ctypes.wintypes as _wt56
+        _tree56 = _ast56.parse(src)
+        _ifwin = next(n for n in _tree56.body
+                      if isinstance(n, _ast56.If) and '_is_windows' in _ast56.unparse(n.test))
+        class _FakeCtypes56:
+            def __init__(self, real): self._r = real
+            def __getattr__(self, k):
+                return _ct56.CFUNCTYPE if k == 'WINFUNCTYPE' else getattr(self._r, k)
+        import os as _os56
+        _ns56 = {'ctypes': _FakeCtypes56(_ct56), 'wintypes': _wt56, 'os': _os56}
+        exec(compile(_ast56.Module(body=_ifwin.body, type_ignores=[]),
+                     '<tray-win>', 'exec'), _ns56)
+        ok_winstruct = (_ct56.sizeof(_ns56['_NOTIFYICONDATAW']) > 0 and
+                        _ct56.sizeof(_ns56['_WNDCLASSW']) > 0)
+    except Exception as _we:
+        print('  F35 Windows结构体子项异常: %s' % _we)
+        ok_winstruct = False
+
+    f35_behavior = all([ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm, ok_winstruct])
     if not f35_behavior:
-        print('  F35 子项: nowin=%s hide=%s restore=%s cancel=%s confirm=%s' % (
-            ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm))
+        print('  F35 子项: nowin=%s hide=%s restore=%s cancel=%s confirm=%s winstruct=%s' % (
+            ok_no_win, ok_hide, ok_restore, ok_cancel, ok_confirm, ok_winstruct))
 except Exception as _e:
     print('  F35 行为异常: %s' % _e)
 
