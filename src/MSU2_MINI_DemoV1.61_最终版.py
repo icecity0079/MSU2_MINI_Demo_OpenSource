@@ -16,7 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
-修复批次 : V1.62（间歇性抗遮挡/歌词黑屏 + 刷新枚举失效根治；源码文件名沿用 V1.61）
+修复批次 : V1.63（根治抗遮挡被遮挡失效：WGC/PW无帧时禁用矩形抓屏兜底，改复用上一帧；源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -1837,9 +1837,11 @@ class DisplayCapture:
           绝不因"静止/过期"丢帧。矩形抓屏仅作最后兜底且检测超界，
           超界直接返回 None（让上层保留上一帧），不抓黑边。
 
-        anti_occlusion=True(普通窗体)路径：
-            • 超界：1) PrintWindow(0.12s) → 2) WGC(allow_stale) → None
-            • 未超界：1) WGC(allow_stale) → 2) PrintWindow(0.5s) → 3) 矩形抓屏
+        anti_occlusion=True(普通窗体)路径（V1.63：绝不回退矩形抓屏）：
+            • 超界：1) PrintWindow(0.12s) → 2) WGC(allow_stale) → 3) 复用上一帧/None
+            • 未超界：1) WGC(allow_stale) → 2) PrintWindow(0.12s) → 3) 复用上一帧/None
+          矩形抓屏仅在 anti_occlusion=False 时使用；抗遮挡开启时抓矩形会抓到
+          遮挡窗口的画面，这正是用户反馈「被遮挡无法正常显示」的真正根因。
 
         lyrics_black=True(歌词专用)路径：动态读 GWL_EXSTYLE 识别分层窗强制进入。
             1) 窗口不可见/最小化 → 全黑帧
@@ -1899,18 +1901,30 @@ class DisplayCapture:
                 self._diag_capture(hwnd, 'lyrics-黑帧(WGC/PW均无帧)')
                 return self._black_frame()
 
-            # ---------- 普通窗体路径（V1.61：绝不置前）----------
+            # ---------- 普通窗体路径（绝不置前）----------
             #
-            # V1.61 关键修正——超界时抓屏路径优先级反转：
-            #   真机日志证实 V1.53 的假设「WGC 是捕获屏幕外部分的唯一可靠路径」是错的。
-            #   WGC 抓的是 DWM 合成表面，窗口移出屏幕后那部分区域 DWM 不再合成，
-            #   返回的帧里就是黑边；而 PrintWindow 让应用把整窗重绘到内存 DC，
-            #   与屏幕位置无关，才是屏幕外场景真正可靠的路径。
-            #   日志同时证实 PrintWindow 对这些窗口有效（启动时抓到非黑帧）。
-            #   故：超界 → PrintWindow 优先、WGC 回退；未超界 → WGC 优先（抗遮挡最佳）。
+            # V1.63 根治「被遮挡无法正常显示」的真正根因：
+            #   旧版在 WGC 未 ready(pending/failed) 且 PrintWindow 无帧/全黑时，
+            #   会 fall through 到末尾的"矩形抓屏" grab_rect(rect)。矩形抓屏用
+            #   mss 抓屏幕上该矩形区域——窗口被遮挡时抓到的就是遮挡它的窗口画面，
+            #   于是"开了抗遮挡反而在被遮挡时显示遮挡物"。V1.62 的指数退避/
+            #   首帧宽限/主动预热只降低进入此窗口的概率，没有堵住兜底漏洞。
+            #   新版：抗遮挡模式下 WGC/PW 都无帧 → 复用该窗口上一帧；完全没有
+            #   则返回 None 让上层保留 LCD 上一帧。绝不抓矩形（那是遮挡物）。
+            #
+            # 超界场景沿用 V1.61 结论：WGC 抓 DWM 合成表面，窗口移出屏幕后
+            # 那部分是黑边；PrintWindow 让应用重绘整窗到内存 DC，与位置无关。
+            # 故：超界 → PrintWindow 优先、WGC 回退；未超界 → WGC 优先。
             rect = self._window_rect(hwnd)
             outside = self.rect_outside_screen(rect) if rect else False
             now = time.time()
+
+            def _cache(frm, path):
+                """缓存成功帧供无帧期复用，并写抓屏诊断。"""
+                self._last_window_hwnd = int(hwnd)
+                self._last_window_frame = frm
+                self._diag_capture(hwnd, path)
+                return frm
 
             if anti_occlusion:
                 if outside:
@@ -1921,33 +1935,40 @@ class DisplayCapture:
                         self._pw_retry_ts = now
                         frm = self._grab_printwindow(hwnd)
                         if frm is not None and not _is_blank(frm):
-                            self._diag_capture(hwnd, '超界-PrintWindow优先')
-                            return frm
+                            return _cache(frm, '超界-PrintWindow优先')
                     # 2) PW 无帧/全黑：WGC 回退（含屏幕内部分，至少不是全黑）
                     if wgc_ensure(hwnd) == 'ready':
                         frm = wgc_get_frame(max_age=6.0, allow_stale=True)
                         if frm is not None:
-                            self._diag_capture(hwnd, '超界-WGC回退')
-                            return frm
+                            return _cache(frm, '超界-WGC回退')
                 else:
                     # 1) 未超界：WGC 优先（抗遮挡，抓窗口真实纹理）
                     if wgc_ensure(hwnd) == 'ready':
                         frm = wgc_get_frame(max_age=6.0, allow_stale=True)
                         if frm is not None:
-                            self._diag_capture(hwnd, '普通-WGC')
-                            return frm
-                    # 2) WGC 无帧：PrintWindow 节流重试
-                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.5:
+                            return _cache(frm, '普通-WGC')
+                    # 2) WGC 无帧(pending/failed)：PrintWindow 节流重试。
+                    #    V1.63: 节流 0.5s → 0.12s，缩短 WGC 首帧空窗期，
+                    #    让 PW 尽快补帧（PW 本身也抗遮挡）。
+                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
                         self._pw_retry_ts = now
                         frm = self._grab_printwindow(hwnd)
                         if frm is not None and not _is_blank(frm):
-                            self._diag_capture(hwnd, '普通-PrintWindow')
-                            return frm
-            # 3) 矩形抓屏兜底：超界则放弃（屏幕外没像素，抓了也是黑边）
+                            return _cache(frm, '普通-PrintWindow')
+                # 3) V1.63 核心：WGC/PW 都无帧，绝不回退矩形抓屏（会抓到遮挡物）。
+                #    复用同一窗口的上一帧；无上一帧则返回 None 保留 LCD 上一帧。
+                if (getattr(self, '_last_window_hwnd', 0) == int(hwnd) and
+                        getattr(self, '_last_window_frame', None) is not None):
+                    self._diag_capture(hwnd, '抗遮挡-复用上一帧(绝不抓遮挡物)')
+                    return self._last_window_frame
+                self._diag_capture(hwnd, '抗遮挡-全路径失败无上一帧')
+                return None
+
+            # 3) 矩形抓屏兜底：仅"未开抗遮挡"时可用（遮挡由用户自行承担）
             if rect is None:
                 return None
             if outside:
-                # 窗体移到屏幕外且 PW/WGC 都无帧：保留上一帧，不抓错误黑边
+                # 窗体移到屏幕外且无帧：保留上一帧，不抓错误黑边
                 self._diag_capture(hwnd, '超界-全路径失败保留上一帧')
                 return None
             self._diag_capture(hwnd, '普通-矩形抓屏')

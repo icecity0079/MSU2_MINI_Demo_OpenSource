@@ -641,14 +641,15 @@ try:
     ok1 = (frm is not None and frm.shape == (3, 4, 3) and
            frm[1, 1].tolist() == [255, 255, 255] and not sct.regions)
 
-    # 2) 全黑：回退矩形抓屏(不置前)。V1.53 取消永久拉黑，改节流重试
-    #    front_calls 应为空（滚动移除强制置前）
+    # 2) V1.63 根治：抗遮挡开启时 WGC/PW 都无帧，绝不回退矩形抓屏
+    #    （矩形抓屏抓到的是遮挡物画面，正是"被遮挡无法显示"的根因）。
+    #    第1步已缓存 hwnd=11 的帧，此处 hwnd=12 无匹配上一帧 → 返回 None。
     gg.fill = 'black'
-    cap.grab_window(12, anti_occlusion=True)
-    ok2 = (bool(sct.regions) and not gu.front_calls and
+    frm_black = cap.grab_window(12, anti_occlusion=True)
+    ok2 = (frm_black is None and not sct.regions and not gu.front_calls and
            not hasattr(cap, '_pw_blacklist'))   # 确认已无永久黑名单
 
-    # 3) 节流期内(0.5s)不再重试 PrintWindow（但不再永久拉黑）
+    # 3) 节流期内(0.12s)不再重试 PrintWindow（但不再永久拉黑）
     #    第2步刚触发过 PrintWindow 并设 _pw_retry_ts，紧接着调用应被节流挡住
     gg.fill = 'content'
     n_before = gu.print_calls
@@ -1258,12 +1259,12 @@ report('F32 V1.53：移出屏幕外仍能捕获(stale复用+超界检测+节流�
 # ---------- F33 V1.54: 超界时 PrintWindow 优先（根因修正） ----------
 f33_static = (
     'outside = self.rect_outside_screen(rect) if rect else False' in src and
-    "self._diag_capture(hwnd, '超界-PrintWindow优先')" in src and
-    "self._diag_capture(hwnd, '超界-WGC回退')" in src and
-    "self._diag_capture(hwnd, '普通-WGC')" in src and
+    "_cache(frm, '超界-PrintWindow优先')" in src and
+    "_cache(frm, '超界-WGC回退')" in src and
+    "_cache(frm, '普通-WGC')" in src and
     "self._diag_capture(hwnd, '超界-全路径失败保留上一帧')" in src and
     '>= 0.12' in src and                          # 超界 PW 节流更积极
-    'WGC 抓的是 DWM 合成表面' in src and           # 根因注释在源码中
+    'DWM 合成表面' in src and                      # 根因注释在源码中
     '_pw_retry_ts' in src                         # 节流仍在
 )
 
@@ -2215,6 +2216,107 @@ except Exception as _e:
 report('F46 V1.62：刷新异常域拆分+空列表200ms重试',
        f46_static and f46_behavior,
        f'静态={f46_static} 行为={f46_behavior}')
+
+# ---------- F47 V1.63：抗遮挡无帧时禁用矩形抓屏兜底（被遮挡失效根治） ----------
+# 用户反馈"又出现被遮挡无法正常显示，其他正常"：真正根因不是 WGC 退避，
+# 而是 grab_window 普通窗体路径在 WGC 未 ready + PW 无帧/全黑时 fall through
+# 到矩形抓屏 grab_rect——矩形抓屏抓到的是遮挡窗口的画面。V1.63 改为复用上一帧。
+f47_static = (
+    "'抗遮挡-复用上一帧(绝不抓遮挡物)'" in src and
+    '_last_window_hwnd' in src and
+    '_last_window_frame' in src and
+    "getattr(self, '_last_window_hwnd', 0) == int(hwnd)" in src and
+    'def _cache(frm, path):' in src and
+    "self._diag_capture(hwnd, '抗遮挡-全路径失败无上一帧')" in src and
+    '矩形抓屏兜底：仅"未开抗遮挡"时可用' in src and
+    "self._diag_capture(hwnd, '普通-矩形抓屏')" in src
+)
+f47_behavior = False
+_ct7_saved, _pl7_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct7 = types.ModuleType('ctypes')
+    gu7, gg7 = _U32Print(), _GDI()
+    fake_ct7.windll = types.SimpleNamespace(user32=gu7, gdi32=gg7)
+    fake_ct7.create_string_buffer = _RawBuf
+    fake_ct7.byref = lambda x: x
+    wt7 = types.ModuleType('ctypes.wintypes'); wt7.RECT = _Rect3
+    fake_ct7.wintypes = wt7
+    sys.modules['ctypes'] = fake_ct7
+    sys.platform = 'win32'
+
+    class _Clock7:
+        def __init__(self): self.t = 100.0
+        def time(self): self.t += 1.0; return self.t
+    ns7 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock7(),
+           '_is_layered_hwnd': lambda h: False}
+    blank7 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank7)
+    exec(compile(blank7, '<f47-blank>', 'exec'), ns7)
+    cls7 = next(n for n in tree.body
+                if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm7 = ast.Module(body=[cls7], type_ignores=[]); ast.fix_missing_locations(cm7)
+    ns7['wgc_ensure'] = lambda h: 'failed'
+    ns7['wgc_get_frame'] = lambda *a, **k: None
+    exec(compile(cm7, '<f47-cap>', 'exec'), ns7)
+
+    cap7 = ns7['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    paths7 = []
+    cap7._window_rect = lambda h: (0, 0, 4, 3)
+    cap7.rect_outside_screen = lambda r: False
+    cap7._diag_capture = lambda h, p, d='': paths7.append(p)
+    rect_calls = [0]
+
+    def _grab_rect7(r):
+        rect_calls[0] += 1
+        return np.full((3, 4, 3), 99, dtype=np.uint8)
+
+    cap7.grab_rect = _grab_rect7
+
+    # 场景1：WGC failed + PW 无帧 + 无上一帧 → 绝不抓矩形，返回 None
+    cap7._grab_printwindow = lambda h: None
+    cap7.__dict__.pop('_last_window_frame', None)
+    cap7.__dict__.pop('_last_window_hwnd', None)
+    cap7._pw_retry_ts = 0.0
+    fr1 = cap7.grab_window(77, anti_occlusion=True)
+    ok_no_rect = (fr1 is None and rect_calls[0] == 0 and
+                  '抗遮挡-全路径失败无上一帧' in paths7)
+
+    # 场景2：PW 成功帧被缓存 → 后续无帧时复用同一窗口上一帧，仍不抓矩形
+    cap7._pw_retry_ts = 0.0
+    cap7._grab_printwindow = lambda h: np.full((3, 4, 3), 40, dtype=np.uint8)
+    fr2 = cap7.grab_window(77, anti_occlusion=True)
+    cached = (fr2 is not None and int(fr2[0, 0, 0]) == 40 and
+              cap7._last_window_hwnd == 77 and
+              int(cap7._last_window_frame[0, 0, 0]) == 40)
+    cap7._pw_retry_ts = 0.0
+    cap7._grab_printwindow = lambda h: None
+    paths7.clear()
+    fr3 = cap7.grab_window(77, anti_occlusion=True)
+    ok_reuse = (fr3 is not None and int(fr3[0, 0, 0]) == 40 and
+                rect_calls[0] == 0 and
+                '抗遮挡-复用上一帧(绝不抓遮挡物)' in paths7)
+
+    # 场景3：未开抗遮挡 → 矩形抓屏兜底仍保留（不回归原行为）
+    rc_before = rect_calls[0]
+    fr4 = cap7.grab_window(77, anti_occlusion=False)
+    ok_plain = (fr4 is not None and int(fr4[0, 0, 0]) == 99 and
+                rect_calls[0] == rc_before + 1)
+
+    f47_behavior = ok_no_rect and cached and ok_reuse and ok_plain
+    if not f47_behavior:
+        print(f'  F47 子项: no_rect={ok_no_rect} cached={cached} '
+              f'reuse={ok_reuse} plain={ok_plain} paths={paths7}')
+except Exception as _e:
+    print('  F47 行为异常: %s' % _e)
+finally:
+    sys.platform = _pl7_saved
+    if _ct7_saved is not None:
+        sys.modules['ctypes'] = _ct7_saved
+    else:
+        sys.modules.pop('ctypes', None)
+report('F47 V1.63：抗遮挡无帧禁用矩形抓屏(复用上一帧,根治遮挡失效)',
+       f47_static and f47_behavior,
+       f'静态={f47_static} 行为={f47_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
