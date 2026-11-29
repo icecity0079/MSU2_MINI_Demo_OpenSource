@@ -132,12 +132,20 @@ assert len(names) >= 980 and any('_tk_data' in n for n in names)
 - 本地 Git 仓库 23 个 commit，最新 `0f5c05e`。
 
 ### 待办 / 局限
-- **GitHub 远端推送受阻**：当前 GitHub 连接器为 App 安装令牌（`ghu_`），读权限正常、写权限被拒
-  （所有 Contents API / git push / MCP push_files 均返回 `403 Resource not accessible by integration`）。
-  原因：该 App 未被授予仓库 Contents 写权限。需用户在 GitHub 端为连接器 App 开通写权限，
-  或改用具备 `repo` scope 的 PAT / 直接在网页手动上传。本继承包即为此准备的离线交付物。
+- **GitHub 远端推送受阻（已穷尽诊断）**：当前 GitHub 连接器为 App 安装令牌（`ghu_`），读权限正常、写权限被拒。
+  已验证的 6 条写通道全部返回同一错误 `403 Resource not accessible by integration`：
+  `get_token.sh` + Contents API、`create_or_update_file`、`push_files`（MCP）、
+  git push（oauth2/x-access-token/askpass/extraHeader 四种凭据方式）、gh CLI（未登录）。
+  根因：该 App 未被授予仓库 Contents 写权限，与用户重新授权无关（重授权只刷新令牌、不改权限范围）。
+  **解决方式（任选其一）**：
+  1. 在 GitHub 端给连接器 App 开通 Contents: write 后，执行 `bash tools/upload_to_github.sh gh`；
+  2. 用具备 `repo` scope 的 classic PAT：`GITHUB_PAT=ghp_xxx bash tools/upload_to_github.sh pat`；
+  3. 直接在 github.com 网页手动上传本继承包。
+  一键脚本 `tools/upload_to_github.sh` 已备好，权限一通即可推送全部 4 个 commit。
 - **真机验证缺口**：WGC 捕获、托盘菜单弹窗、歌词窗 alpha 合成需 Windows 10 1903+/11 真机确认；
   沙箱（Wine/Xvfb）只做 mock 状态机与静态契约验证。
+- **测试脚本已兼容两种布局**：平铺工作区（源码与测试同级）与仓库分层（测试在 `tests/`、源码在 `src/`、字节码在 `docs/`），
+  均实测 40 PASS / 0 FAIL。
 
 ---
 
