@@ -625,6 +625,7 @@ try:
     blank_mod = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
     ast.fix_missing_locations(blank_mod)
     exec(compile(blank_mod, '<f22-blank>', 'exec'), ns)
+    ns['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
     cls = next(n for n in tree.body
                if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
     cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
@@ -870,7 +871,9 @@ try:
         ast.fix_missing_locations(_m25)
         exec(compile(_m25, '<f25-hidden>', 'exec'), ns25)
         wins = ns25['enumerate_windows'](include_hidden=True)
-        f25_behavior = (any(h == 1001 and '透明窗' in t and 'foobar2000' in t for h, t in wins) and
+        # V1.70: eslyric 类名窗口由白名单优先归【歌词窗】（旧版归【透明窗】），两者均属歌词窗分组
+        f25_behavior = (any(h == 1001 and ('透明窗' in t or '歌词窗' in t) and 'foobar2000' in t
+                            for h, t in wins) and
                         not any(h == 1002 for h, t in wins))
     finally:
         sys.platform = _saved_platform25
@@ -1256,15 +1259,19 @@ report('F32 V1.53：移出屏幕外仍能捕获(stale复用+超界检测+节流�
        f32_static and f32_behavior,
        f'静态={f32_static} 行为={f32_behavior}')
 
-# ---------- F33 V1.54: 超界时 PrintWindow 优先（根因修正） ----------
+# ---------- F33 V1.72: 超界PW重绘主路径 + 未超界WGC主路径（按超界分流） ----------
 f33_static = (
     'outside = self.rect_outside_screen(rect) if rect else False' in src and
-    "_cache(frm, '超界-PrintWindow优先')" in src and
-    "_cache(frm, '超界-WGC回退')" in src and
-    "_cache(frm, '普通-WGC')" in src and
-    "self._diag_capture(hwnd, '超界-全路径失败保留上一帧')" in src and
-    '>= 0.12' in src and                          # 超界 PW 节流更积极
-    'DWM 合成表面' in src and                      # 根因注释在源码中
+    "if not outside and wgc_ensure(hwnd) == 'ready':" in src and  # V1.72: WGC 仅限未超界
+    "'抗遮挡-WGC主路径'" in src and
+    "'抗遮挡-超界PW重绘主路径(V1.72)'" in src and  # V1.72: 超界 PW 主路径
+    "'抗遮挡-WGC回退(超界)'" in src and            # V1.72: 超界 WGC 仅兜底
+    "'抗遮挡-PrintWindow兜底'" in src and          # 未超界 PW 兜底
+    "'抗遮挡-超界全路径失败复用上一帧'" in src and
+    "'抗遮挡-超界无帧无缓存'" in src and
+    'wgc_get_frame(max_age=2.5, allow_stale=False)' in src and  # 只取新鲜帧
+    'pw_locked' not in src and                    # V1.68: 移除 PW 锁定(饿死 WGC)
+    '_PW_HOLD_SEC' not in src and                 # 锁定常量已删
     '_pw_retry_ts' in src                         # 节流仍在
 )
 
@@ -1295,18 +1302,19 @@ try:
     blank_mod = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
     ast.fix_missing_locations(blank_mod)
     exec(compile(blank_mod, '<f33-blank>', 'exec'), ns3)
+    ns3['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
 
     cls = next(n for n in tree.body
                if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
     cm = ast.Module(body=[cls], type_ignores=[]); ast.fix_missing_locations(cm)
 
-    # mock WGC：可控 ready / 记录取帧次数
-    wgc3 = {'calls': 0, 'ready': True}
+    # mock WGC：可控 ready / 可控有帧 / 记录取帧次数
+    wgc3 = {'calls': 0, 'ready': True, 'frame': True}
     def _wgc_ensure3(h):
         return 'ready' if wgc3['ready'] else 'failed'
     def _wgc_get_frame3(*a, **k):
         wgc3['calls'] += 1
-        return np.full((3, 4, 3), 40, dtype=np.uint8)
+        return np.full((3, 4, 3), 40, dtype=np.uint8) if wgc3['frame'] else None
     ns3['wgc_ensure'] = _wgc_ensure3
     ns3['wgc_get_frame'] = _wgc_get_frame3
     exec(compile(cm, '<f33-cap>', 'exec'), ns3)
@@ -1317,33 +1325,49 @@ try:
     cap._diag_capture = lambda h, p, d='': paths.append(p)
     cap.grab_rect = lambda r: np.full((3, 4, 3), 99, dtype=np.uint8)
 
-    # 场景1：超界 + PW 有效 + WGC 有帧 → 必须走 PrintWindow（不取 WGC 帧）
+    # 场景1（V1.72 核心）：超界 + PW 有效 → 超界PW重绘主路径。
+    #        WGC 主路径被 "if not outside" 挡住，WGC 完全不介入（根治冻结在移出前画面）。
     cap.rect_outside_screen = lambda r: True
     gg3.fill = 'content'
+    wgc3['ready'] = True; wgc3['frame'] = True
     cap._pw_retry_ts = 0.0
     gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
     cap.grab_window(31, anti_occlusion=True)
-    ok1 = ('超界-PrintWindow优先' in paths and gu3.print_calls == 1
+    ok1 = ('抗遮挡-超界PW重绘主路径(V1.72)' in paths and gu3.print_calls >= 1
            and wgc3['calls'] == 0)
 
-    # 场景2：未超界 + WGC 有帧 → 必须走 WGC，不走 PrintWindow
+    # 场景2：未超界 + WGC 有帧 → WGC 主路径（PW 不参与，保持 V1.71 语义）
     cap.rect_outside_screen = lambda r: False
+    gg3.fill = 'content'
+    wgc3['ready'] = True; wgc3['frame'] = True
+    cap._pw_retry_ts = 0.0
     gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
     cap.grab_window(32, anti_occlusion=True)
-    ok2 = ('普通-WGC' in paths and wgc3['calls'] == 1
+    ok2 = ('抗遮挡-WGC主路径' in paths and wgc3['calls'] >= 1
            and gu3.print_calls == 0)
 
-    # 场景3：超界 + PW 全黑 + WGC 有帧 → 回退 WGC
+    # 场景3：超界 + PW 全黑 + WGC 有帧 → WGC 回退(超界)（PW 试过但不可用）
     cap.rect_outside_screen = lambda r: True
     gg3.fill = 'black'
+    wgc3['ready'] = True; wgc3['frame'] = True
     cap._pw_retry_ts = 0.0
     gu3.print_calls = 0; wgc3['calls'] = 0; paths.clear()
     cap.grab_window(33, anti_occlusion=True)
-    ok3 = ('超界-WGC回退' in paths and wgc3['calls'] >= 1)
+    ok3 = ('抗遮挡-WGC回退(超界)' in paths and gu3.print_calls >= 1
+           and wgc3['calls'] >= 1)
 
-    f33_behavior = ok1 and ok2 and ok3
+    # 场景4：超界 + PW 全黑 + WGC 无帧 → 复用同一窗口上一帧（同 hwnd 33）
+    cap.rect_outside_screen = lambda r: True
+    gg3.fill = 'black'
+    wgc3['ready'] = True; wgc3['frame'] = False
+    cap._pw_retry_ts = 0.0
+    paths.clear()
+    f4 = cap.grab_window(33, anti_occlusion=True)
+    ok4 = (f4 is not None and '抗遮挡-超界全路径失败复用上一帧' in paths)
+
+    f33_behavior = ok1 and ok2 and ok3 and ok4
     if not f33_behavior:
-        print(f'  F33 子项: ok1={ok1} ok2={ok2} ok3={ok3} paths={paths}')
+        print(f'  F33 子项: ok1={ok1} ok2={ok2} ok3={ok3} ok4={ok4} paths={paths}')
 finally:
     sys.platform = _pl3_saved
     if _ct3_saved is not None:
@@ -1351,7 +1375,7 @@ finally:
     else:
         sys.modules.pop('ctypes', None)
 
-report('F33 V1.54：超界PrintWindow优先/未超界WGC优先(PW失败回退)',
+report('F33 V1.72：按超界分流——超界PW重绘主路径/未超界WGC主路径',
        f33_static and f33_behavior,
        f'静态={f33_static} 行为={f33_behavior}')
 
@@ -1694,7 +1718,8 @@ f38_about = (
     '完善者：icecity0079' in src and
     'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource' in src
 )
-# AST: 菜单恰好 3 项（恢复/关于/退出），AppendMenuW 调用 3 次
+# AST: 恢复/关于/退出 3 次 + V1.74 显示模式循环 1 次 + V1.77 计时子菜单 3 次
+#      + 子菜单挂载 1 次 = 8 个 AppendMenuW Call 节点
 f38_menu_argc_ok = False
 try:
     import ast as _ast38
@@ -1702,8 +1727,8 @@ try:
     _menu38 = [n for n in _ast38.walk(_t38)
                if isinstance(n, _ast38.Call) and
                isinstance(n.func, _ast38.Attribute) and n.func.attr == 'AppendMenuW']
-    # 1 次 argtypes 声明不算 Call，实际 AppendMenuW(...) 调用恰好 3 次
-    f38_menu_argc_ok = (len(_menu38) == 3)
+    # 1 次 argtypes 声明不算 Call；循环内 1 个 AST 节点代表多项
+    f38_menu_argc_ok = (len(_menu38) == 8)
 except Exception as _e:
     print('  F38 AST 菜单项检查异常: %s' % _e)
 
@@ -1719,7 +1744,7 @@ f38_layout = (
 
 report('F38 V1.59：任务栏图标+关于菜单+配置行宽度适配',
        f38_icon and f38_about and f38_menu_argc_ok and f38_layout,
-       f'图标={f38_icon} 关于={f38_about} 菜单3项={f38_menu_argc_ok} 布局={f38_layout}')
+       f'图标={f38_icon} 关于={f38_about} 菜单调用8处={f38_menu_argc_ok} 布局={f38_layout}')
 
 # ---------- F39 V1.60：托盘菜单改 tkinter 原生菜单（中文显示根治） ----------
 f39_static = (
@@ -1745,10 +1770,20 @@ try:
     _m60 = _ilu39.module_from_spec(_spec60)
     _spec60.loader.exec_module(_m60)
 
-    _calls39 = {'cmds': [], 'popup': None, 'sep': 0, 'update': 0}
+    _calls39 = {'cmds': [], 'popup': None, 'sep': 0, 'update': 0, 'cascade': [],
+                'submenu': []}
     class _FakeMenu39:
-        def __init__(self, *a, **k): pass
-        def add_command(self, **kw): _calls39['cmds'].append(kw.get('label'))
+        def __init__(self, *a, **k):
+            # 子菜单 tk.Menu(m, ...) 首参是 Menu；主菜单 tk.Menu(root, ...) 首参是 root
+            self._is_sub = bool(a) and isinstance(a[0], _FakeMenu39)
+        def add_command(self, **kw):
+            # V1.77: 子菜单的命令单独记录，不污染主菜单项列表
+            if self._is_sub:
+                _calls39['submenu'].append(kw.get('label'))
+            else:
+                _calls39['cmds'].append(kw.get('label'))
+        # V1.74: 托盘新增「显示模式」级联子菜单；V1.77 电子计时子菜单
+        def add_cascade(self, **kw): _calls39['cascade'].append(kw.get('label'))
         def add_separator(self): _calls39['sep'] += 1
         def tk_popup(self, x, y): _calls39['popup'] = (x, y)
         def unpost(self): pass
@@ -1758,12 +1793,21 @@ try:
     _old_menu39 = _m60.tk.Menu
     _old_root39 = _m60.UI_ROOT
     _old_held39 = _m60._TK_TRAY_MENU
+    _old_state39 = _m60.State_machine
     try:
         _m60.tk.Menu = _FakeMenu39
         _m60.UI_ROOT = _FakeRoot39()
         _m60._TK_TRAY_MENU = None
+        _m60.State_machine = 5          # V1.75: 当前模式=PC投屏，验证 ✔ 标注位置
         _m60._tk_tray_menu_ui(111, 222)
-        f39_behavior = (_calls39['cmds'] == ['恢复', '关于', '退出'] and
+        # V1.75+V1.77: 主菜单项 = 7 模式(第5项带✔) + 恢复 + 关于 + 退出
+        # V1.77: 另有「电子计时」级联子菜单(开始/暂停/重置，无✔)
+        _want39 = [('✔ ' if _i == 5 else '  ') + _n
+                   for _i, _n in enumerate(_m60.STATE_NAMES)]
+        _want39 += ['恢复', '关于', '退出']
+        f39_behavior = (_calls39['cmds'] == _want39 and
+                        _calls39['cascade'] == ['电子计时'] and
+                        _calls39['submenu'] == ['开始', '暂停', '重置'] and
                         _calls39['popup'] == (111, 222) and
                         _calls39['sep'] == 1 and _calls39['update'] == 1 and
                         _m60._TK_TRAY_MENU is not None)
@@ -1773,6 +1817,7 @@ try:
         _m60.tk.Menu = _old_menu39
         _m60.UI_ROOT = _old_root39
         _m60._TK_TRAY_MENU = _old_held39
+        _m60.State_machine = _old_state39
 except Exception as _e:
     print('  F39 行为异常: %s' % _e)
 
@@ -2196,6 +2241,11 @@ try:
             'root': _root,
             '_retry': False,
         }
+        # V1.73: _on_refresh 现在调用 _reset_source_filter() 恢复完整候选列表；
+        # 闭包本体不随函数体抽取，这里按等效行为补 mock。
+        def _reset46(label=None):
+            _combo['values'] = [t for _, t in _ns['_sources']]
+        _ns['_reset_source_filter'] = _reset46
         exec(_code46, _ns)
         return _ns, _combo, _root, _picked
 
@@ -2252,6 +2302,7 @@ try:
     blank7 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
     ast.fix_missing_locations(blank7)
     exec(compile(blank7, '<f47-blank>', 'exec'), ns7)
+    ns7['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
     cls7 = next(n for n in tree.body
                 if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
     cm7 = ast.Module(body=[cls7], type_ignores=[]); ast.fix_missing_locations(cm7)
@@ -2292,9 +2343,12 @@ try:
     cap7._grab_printwindow = lambda h: None
     paths7.clear()
     fr3 = cap7.grab_window(77, anti_occlusion=True)
+    # V1.66: PW 成功后 2s 锁定态走"PW锁定-节流间隙复用"；超时则走旧的
+    #       "复用上一帧(绝不抓遮挡物)"。两者都不抓矩形、都复用 40，等价。
+    _reuse_path = ('抗遮挡-PW锁定-节流间隙复用' in paths7 or
+                   '抗遮挡-复用上一帧(绝不抓遮挡物)' in paths7)
     ok_reuse = (fr3 is not None and int(fr3[0, 0, 0]) == 40 and
-                rect_calls[0] == 0 and
-                '抗遮挡-复用上一帧(绝不抓遮挡物)' in paths7)
+                rect_calls[0] == 0 and _reuse_path)
 
     # 场景3：未开抗遮挡 → 矩形抓屏兜底仍保留（不回归原行为）
     rc_before = rect_calls[0]
@@ -2318,20 +2372,23 @@ report('F47 V1.63：抗遮挡无帧禁用矩形抓屏(复用上一帧,根治遮�
        f47_static and f47_behavior,
        f'静态={f47_static} 行为={f47_behavior}')
 
-# ---------- F48 V1.64：帧源黏性抑频闪 + 枚举放宽 + 按标题兜底 ----------
-# 用户反馈"还是存在查找不到的窗体 并且频闪"。频闪根因：WGC 首帧空窗期 0.12s
-# 节流的 PW 与 WGC 帧内容/尺寸不同、逐帧交替。修复：帧源黏性锁定。
+# ---------- F48 V1.68：WGC新鲜帧主路径根治PW饿死WGC + 枚举/诊断 ----------
+# 用户第5次真机日志铁证："WGC 抗遮挡已启动"但抓屏路径全是 PW 主路径/PW 锁定
+# 复用——WGC 帧从未被取用。根因：V1.65/66 PW 锁定 2s + _is_blank 只判全黑判不出
+# 视频窗陈旧帧，PW 一直霸占帧源饿死 WGC。V1.68 恢复 WGC 新鲜帧主路径、PW 仅兜底。
 f48_static = (
-    '_WGC_STICK_SEC' in src and
-    "_frame_kind = 'wgc'" in src and
-    "_frame_kind = 'pw'" in src and
-    "kind == 'wgc' and wgc_stick" in src and
-    '普通-WGC空窗-锁定复用上一帧' in src and
-    "_stick_sec = globals().get('_WGC_STICK_SEC', 6.0)" in src and
-    'w < 60 or h < 40' in src and                 # 普通窗门槛放宽
-    'cls != ' in src and                           # #32770 对话框不再一刀切
-    'len(out) >= 200' in src and                   # 上限提高
-    "'【隐藏窗】'" in src and                       # 不可见窗纳入
+    "'抗遮挡-WGC主路径'" in src and                # V1.68: WGC 主路径
+    "'抗遮挡-PrintWindow兜底'" in src and          # V1.68: PW 降为兜底
+    'wgc_get_frame(max_age=2.5, allow_stale=False)' in src and  # 只取新鲜帧
+    'pw_locked' not in src and                    # 移除 PW 锁定
+    '_PW_HOLD_SEC' not in src and                 # 锁定常量已删
+    'WGC帧龄' in src and                           # V1.68: 帧龄诊断
+    'WGC无帧' in src and                           # 无帧诊断
+    'def enumerate_capture_sources(mss_module=None, include_hidden=True)' in src and  # V1.67: 恢复UI枚举浮窗
+    'is_float = is_tool or is_layered' in src and  # 隐藏窗仅分层/工具浮窗
+    '普通窗不可见或无标题' in src and              # 不可见/无标题普通窗跳过
+    'len(out) >= 100' in src and                   # 上限收紧
+    '浮窗无标识' in src and                        # 匿名浮窗跳过
     '按标题「' in src                             # 刷新按标题兜底
 )
 f48_behavior = False
@@ -2352,17 +2409,21 @@ try:
         def time(self): self.t += 1.0; return self.t
     ns8 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock8(),
            '_is_layered_hwnd': lambda h: False,
-           '_WGC_STICK_SEC': 6.0}
+           '_WGC_LOCK': __import__('threading').Lock(),
+           '_WGC_STATE': {'frame': None, 'ts': 0.0}}
     blank8 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
     ast.fix_missing_locations(blank8)
     exec(compile(blank8, '<f48-blank>', 'exec'), ns8)
+    ns8['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
     cls8 = next(n for n in tree.body
                 if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
     cm8 = ast.Module(body=[cls8], type_ignores=[]); ast.fix_missing_locations(cm8)
-    wgc8 = {'ready': False}
+    # WGC 可控帧：frame=True 返回帧(=10)，False 返回 None；PW 帧=90
+    wgc8 = {'ready': False, 'frame': True}
     ns8['wgc_ensure'] = lambda h: 'ready' if wgc8['ready'] else 'failed'
-    # WGC 帧=10，PW 帧=90，内容不同——交替即频闪
-    ns8['wgc_get_frame'] = lambda *a, **k: np.full((3, 4, 3), 10, dtype=np.uint8)
+    ns8['wgc_get_frame'] = (lambda *a, **k:
+                            np.full((3, 4, 3), 10, dtype=np.uint8)
+                            if wgc8['frame'] else None)
     exec(compile(cm8, '<f48-cap>', 'exec'), ns8)
 
     cap8 = ns8['DisplayCapture'](backend='mss', mss_module=_MSSMod())
@@ -2371,33 +2432,63 @@ try:
     cap8.rect_outside_screen = lambda r: False
     cap8._diag_capture = lambda h, p, d='': paths8.append(p)
     cap8._pw_retry_ts = 0.0
+    # V1.71: F48 验证 V1.68 基础语义（WGC优先/PW兜底/恢复），
+    # 显式保持 _wgc_trusted=False 让 PW 兜底分支可达（trusted 锁定由 F51 覆盖）。
+    cap8._wgc_trusted = False
 
-    # 场景1：先 WGC 出帧（锁定 wgc），随后 WGC 空窗 + PW 有帧。
-    #        黏性期内必须复用 WGC 上一帧(=10)，绝不切到 PW(=90) → 无交替频闪。
-    wgc8['ready'] = True
-    f1 = cap8.grab_window(88, anti_occlusion=True)
-    ok_wgc_lock = (f1 is not None and int(f1[0, 0, 0]) == 10 and
-                   cap8._frame_kind == 'wgc')
-    wgc8['ready'] = False
+    # PW mock 可控：pw8['black']=True 时返回全黑帧（模拟硬件加速窗口）
+    pw8 = {'black': False}
+    def _pw8(h):
+        v = 0 if pw8['black'] else 90
+        return np.full((3, 4, 3), v, dtype=np.uint8)
+    cap8._grab_printwindow = _pw8
+
+    # 场景1（V1.68 核心）：WGC 有帧(=10) + PW 也有帧(=90) → 必须走 WGC 主路径(=10)，
+    #        不再让 PW 陈旧帧饿死 WGC（真机日志铁证）。
+    wgc8['ready'] = True; wgc8['frame'] = True
+    pw8['black'] = False
+    cap8._pw_retry_ts = 0.0
+    cap8._wgc_trusted = False
     paths8.clear()
-    cap8._pw_retry_ts = 0.0
-    cap8._grab_printwindow = lambda h: np.full((3, 4, 3), 90, dtype=np.uint8)
-    f2 = cap8.grab_window(88, anti_occlusion=True)
-    ok_sticky = (f2 is not None and int(f2[0, 0, 0]) == 10 and
-                 '普通-WGC空窗-锁定复用上一帧' in paths8)
+    f1 = cap8.grab_window(88, anti_occlusion=True)
+    ok_wgc_main = (f1 is not None and int(f1[0, 0, 0]) == 10 and
+                   '抗遮挡-WGC主路径' in paths8 and
+                   cap8._frame_kind == 'wgc')
 
-    # 场景2：黏性超时后(WGC失联>_WGC_STICK_SEC)才允许切 PW
-    cap8._frame_kind_ts = _Clock8().t - 10.0   # 伪造 10s 前的锁定时间
+    # 场景2：WGC 无帧 + PW 有效 → PW 兜底(=90)，WGC 让位（不再被饿死）
+    wgc8['ready'] = True; wgc8['frame'] = False   # WGC ready 但无新鲜帧
+    pw8['black'] = False
     cap8._pw_retry_ts = 0.0
+    cap8._wgc_trusted = False   # V1.71: trusted=False 才让 PW 兜底可达
+    paths8.clear()
+    f2 = cap8.grab_window(88, anti_occlusion=True)
+    ok_pw_fallback = (f2 is not None and int(f2[0, 0, 0]) == 90 and
+                      '抗遮挡-PrintWindow兜底' in paths8 and
+                      cap8._frame_kind == 'pw')
+
+    # 场景3：WGC 恢复推帧 → 立刻切回 WGC（PW 锁定已移除，不卡在 PW）
+    wgc8['ready'] = True; wgc8['frame'] = True
+    pw8['black'] = False
+    cap8._pw_retry_ts = ns8['time'].t   # 刚 PW 过，节流期内（但不锁定）
     paths8.clear()
     f3 = cap8.grab_window(88, anti_occlusion=True)
-    ok_pw_after = (f3 is not None and int(f3[0, 0, 0]) == 90 and
-                   cap8._frame_kind == 'pw')
+    ok_wgc_reclaim = (f3 is not None and int(f3[0, 0, 0]) == 10 and
+                      '抗遮挡-WGC主路径' in paths8 and
+                      cap8._frame_kind == 'wgc')
 
-    f48_behavior = ok_wgc_lock and ok_sticky and ok_pw_after
+    # 场景4：WGC 无帧 + PW 全黑 → 复用上一帧（绝不抓遮挡物矩形）
+    wgc8['ready'] = False; wgc8['frame'] = False
+    pw8['black'] = True
+    cap8._pw_retry_ts = 0.0
+    cap8._wgc_trusted = False   # V1.71: 让 PW 分支执行(返回黑帧被拒)→落到复用
+    paths8.clear()
+    f4 = cap8.grab_window(88, anti_occlusion=True)
+    ok_reuse = (f4 is not None and '抗遮挡-复用上一帧' in ' '.join(paths8))
+
+    f48_behavior = ok_wgc_main and ok_pw_fallback and ok_wgc_reclaim and ok_reuse
     if not f48_behavior:
-        print(f'  F48 子项: lock={ok_wgc_lock} sticky={ok_sticky} '
-              f'pw_after={ok_pw_after} paths={paths8}')
+        print(f'  F48 子项: wgc_main={ok_wgc_main} pw_fb={ok_pw_fallback} '
+              f'wgc_reclaim={ok_wgc_reclaim} reuse={ok_reuse} paths={paths8}')
 except Exception as _e:
     print('  F48 行为异常: %s' % _e)
 finally:
@@ -2406,9 +2497,1041 @@ finally:
         sys.modules['ctypes'] = _ct8_saved
     else:
         sys.modules.pop('ctypes', None)
-report('F48 V1.64：帧源黏性抑频闪(WGC锁定不切PW)+枚举放宽',
+report('F48 V1.68：WGC新鲜帧主路径+PW仅兜底(日志根治饿死WGC)',
        f48_static and f48_behavior,
        f'静态={f48_static} 行为={f48_behavior}')
+
+# ---------- F49 V1.67：恢复透明窗枚举 + 歌词切后台复用上一帧 ----------
+# 用户第5次反馈"切换后台丢失画面 + 显示不出透明窗体程序"。
+# 修复1: V1.66 把 enumerate_capture_sources 默认 include_hidden 改成 False，
+#        导致 eslyric 分层歌词窗不再进下拉 → 恢复 True。
+# 修复2: 歌词路径 IsIconic/不可见时旧版直接黑帧 → 改为复用上一帧。
+f49_static = (
+    'def enumerate_capture_sources(mss_module=None, include_hidden=True)' in src and  # 恢复枚举浮窗
+    'lyrics-隐藏复用上一帧' in src and                      # 隐藏时复用标记
+    "self.__dict__.get('_last_lyrics_hwnd', 0) == int(hwnd)" in src and  # 按hwnd防串窗
+    "self._last_lyrics_hwnd = int(hwnd)" in src and         # 成功帧记录hwnd
+    "pop('_last_lyrics_hwnd', None)" in src                 # 切源清理
+)
+f49_behavior = False
+try:
+    _saved_ct49 = sys.modules.get('ctypes')
+    fake_ct49 = types.ModuleType('ctypes')
+    class _U32_49:
+        def IsWindow(self, h): return True
+        def IsWindowVisible(self, h): return True
+        def IsIconic(self, h): return True     # 切后台/最小化
+    fake_ct49.windll = types.SimpleNamespace(user32=_U32_49())
+    sys.modules['ctypes'] = fake_ct49
+    _saved_pl49 = sys.platform
+    sys.platform = 'win32'
+    _saved_wgc49 = {k: getattr(mod, k) for k in ('wgc_ensure', 'wgc_get_frame_bgra', 'wgc_get_frame')}
+    mod.wgc_ensure = lambda h: 'failed'
+    mod.wgc_get_frame_bgra = lambda *a, **k: None
+    mod.wgc_get_frame = lambda *a, **k: None
+    try:
+        class _Self49: pass
+        s49 = _Self49()
+        last49 = np.full((3, 4, 3), 77, dtype=np.uint8)   # 上一帧像素=77
+        s49._last_lyrics_frame = last49
+        s49._last_lyrics_hwnd = 555
+        s49._diag_capture = lambda *a, **k: None
+        s49._grab_printwindow = lambda h: None
+        s49._black_frame = mod.DisplayCapture._black_frame
+        # 场景1：同 hwnd 切后台 → 复用上一帧(77)，不是黑帧
+        f1 = mod.DisplayCapture.grab_window(s49, 555, False, True)
+        ok_hidden_reuse = (f1 is not None and int(f1[0, 0, 0]) == 77)
+        # 场景2：不同 hwnd（串窗防护）→ 无匹配上一帧 → 黑帧
+        f2 = mod.DisplayCapture.grab_window(s49, 999, False, True)
+        ok_no_cross = (f2 is not None and int(f2.max()) == 0)
+        f49_behavior = ok_hidden_reuse and ok_no_cross
+        if not f49_behavior:
+            print(f'  F49 子项: reuse={ok_hidden_reuse} no_cross={ok_no_cross}')
+    finally:
+        for k, v in _saved_wgc49.items():
+            setattr(mod, k, v)
+        sys.platform = _saved_pl49
+        if _saved_ct49 is not None:
+            sys.modules['ctypes'] = _saved_ct49
+        else:
+            sys.modules.pop('ctypes', None)
+except Exception as e:
+    print(f'  F49 行为异常: {e!r}')
+report('F49 V1.67：恢复透明窗枚举+歌词切后台复用上一帧(防串窗)',
+       f49_static and f49_behavior,
+       f'静态={f49_static} 行为={f49_behavior}')
+
+# ---------- F50 V1.69：精准捞回 eslyric 横条无标题歌词窗 ----------
+# 用户反馈"eslyric 窗口还是显示不出来"——确认是下拉里没有。根因：V1.65
+# 收紧后普通窗必须"可见+有标题"，eslyric 桌面歌词条无标题又非分层/工具窗，
+# 被一刀切掉。修复：只捞"宽>=100 且 高20~120 且 宽>=高*3"的横条窗(歌词条
+# 几何特征)，系统匿名窗/全屏窗都不满足，不会重现 V1.64 隐藏窗暴增。
+f50_static = (
+    'and w >= 100 and 20 <= h <= 120 and w >= h * 3' in src and
+    'not _minimized and not title' in src and      # V1.70: 排除最小化/有标题
+    'r.left <= -30000 or r.top <= -30000' in src and  # V1.70: 最小化哨兵坐标
+    "'eslyric' in cls.lower()" in src and          # V1.70: 歌词应用白名单
+    "'【歌词窗】" in src and                       # 歌词窗前缀
+    '_no_title_diag' in src and                    # 无标题窗诊断
+    "无标题窗诊断(找歌词窗用" in src              # 诊断日志
+)
+f50_behavior = False
+try:
+    _wins50 = {
+        # eslyric 歌词条：无标题、非分层非工具、横条 800x50 → 应纳入
+        601: {'title': '', 'cls': 'TFormLyrics', 'ex': 0,
+              'rect': (0, 0, 800, 50), 'pid': 12345},
+        # 普通无标题窗 200x150（非横条）→ 应过滤，不暴增
+        602: {'title': '', 'cls': 'Normal', 'ex': 0,
+              'rect': (0, 0, 200, 150), 'pid': 12346},
+        # 极小无标题窗 30x20 → 应过滤
+        603: {'title': '', 'cls': 'Normal', 'ex': 0,
+              'rect': (0, 0, 30, 20), 'pid': 12347},
+        # 分层歌词窗（带 WS_EX_LAYERED，无标题）→ 仍走浮窗纳入
+        604: {'title': '', 'cls': 'LyricsLayer', 'ex': 0x00080000,
+              'rect': (0, 0, 600, 60), 'pid': 12348},
+        # V1.70 哪吒式误判：有标题的横条窗(最小化前 800x50) → 不得标【歌词窗】
+        605: {'title': '魔丸哪吒视频', 'cls': 'Chrome_WidgetWin_1', 'ex': 0,
+              'rect': (0, 0, 800, 50), 'pid': 12349},
+        # V1.70 哪吒最小化：矩形退化为 (-32000,-32000,276,45) → 不得标【歌词窗】
+        606: {'title': '魔丸哪吒视频', 'cls': 'Chrome_WidgetWin_1', 'ex': 0,
+              'rect': (-32000, -32000, -31724, -31955), 'pid': 12350},
+        # V1.70 eslyric 真歌词窗：类名含 uie_eslyric_*，即便带标题也强制歌词窗
+        607: {'title': '桌面歌词', 'cls': 'uie_eslyric_desktop_wnd_class', 'ex': 0,
+              'rect': (1543, 8, 2526, 72), 'pid': 12351},
+    }
+
+    class _BUF50:
+        def __init__(self, n): self.value = ''
+
+    class _DWORD50:
+        def __init__(self): self.value = 0
+
+    class _RECT50:
+        def __init__(self): self.left = self.top = self.right = self.bottom = 0
+
+    class _U50:
+        def IsWindowVisible(self, h): return True
+        def GetWindowTextLengthW(self, h): return len(_wins50[h]['title'])
+        def GetWindowTextW(self, h, b, n): b.value = _wins50[h]['title']
+        def GetWindowThreadProcessId(self, h, p): p.value = _wins50[h]['pid']
+        def GetWindowRect(self, h, r):
+            l, t, rr, b = _wins50[h]['rect']
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return True
+        def GetClassNameW(self, h, b, n): b.value = _wins50[h]['cls']
+        def EnumWindows(self, cb, lp):
+            for h in _wins50:
+                cb(h, lp)
+
+    class _Attr50:
+        def __init__(self, fn): self.fn = fn
+        def __call__(self, *a): return self.fn(*a)
+
+    _u50 = _U50()
+    _u50.GetWindowLongPtrW = _Attr50(lambda h, i: _wins50[h]['ex'])
+    _u50.GetWindowLongW = _Attr50(lambda h, i: _wins50[h]['ex'])
+    _fake50 = types.ModuleType('ctypes')
+    _fake50.windll = types.SimpleNamespace(user32=_u50)
+    _fake50.WINFUNCTYPE = lambda *a: (lambda f: f)
+    _fake50.create_unicode_buffer = _BUF50
+    _fake50.byref = lambda x: x
+    _fake50.c_void_p = type('c_void_p', (), {})
+    _fake50.sizeof = lambda t: 8 if t is _fake50.c_void_p else 4
+    _fake50.c_longlong = int
+    _fake50.c_int = int
+    _wt50 = types.ModuleType('ctypes.wintypes')
+    _wt50.BOOL, _wt50.HWND, _wt50.LPARAM = bool, int, int
+    _wt50.DWORD, _wt50.RECT, _wt50.LONG = _DWORD50, _RECT50, int
+    _fake50.wintypes = _wt50
+    _saved_ct50 = sys.modules.get('ctypes')
+    _saved_pl50 = sys.platform
+    sys.modules['ctypes'] = _fake50
+    sys.platform = 'win32'
+    try:
+        _consts50 = [n for n in tree.body if isinstance(n, ast.Assign) and
+                     any(isinstance(t, ast.Name) and t.id in
+                         ('WS_EX_LAYERED', 'WS_EX_TOOLWINDOW', 'WS_EX_NOACTIVATE',
+                          'GWL_EXSTYLE', '_SYS_WINDOW_CLASSES')
+                         for t in n.targets)]
+        _fns50 = [_f21_node(n) for n in
+                  ('_win_exstyle', '_win_class_name', '_win_process_name',
+                   'enumerate_windows')]
+        _m50 = ast.Module(body=_consts50 + _fns50, type_ignores=[])
+        ast.fix_missing_locations(_m50)
+        _ns50 = {'sys': sys, 'os': _os, 'print': lambda *a, **k: None,
+                 'time': _time, 'np': np}
+        exec(compile(_m50, '<f50-enum>', 'exec'), _ns50)
+        _out50 = dict(_ns50['enumerate_windows'](include_hidden=True))
+        # 场景1：横条无标题歌词窗纳入且带【歌词窗】前缀
+        ok_bar = 601 in _out50 and _out50[601].startswith('【歌词窗】')
+        # 场景2：普通无标题窗/极小窗仍被过滤（不暴增）
+        ok_no_flood = 602 not in _out50 and 603 not in _out50
+        # 场景3：分层歌词窗仍纳入（走【透明窗】浮窗分组）
+        ok_layered = 604 in _out50 and _out50[604].startswith('【透明窗】')
+        # V1.70 场景4/5：哪吒(有标题横条)与最小化横条窗不得标【歌词窗】，应作普通窗
+        ok_no_false = (
+            (605 not in _out50 or not _out50[605].startswith('【')) and
+            (606 not in _out50 or not _out50[606].startswith('【'))
+        )
+        # 场景6：eslyric 歌词应用白名单——带标题也强制歌词窗
+        ok_eslyric = 607 in _out50 and _out50[607].startswith('【歌词窗】')
+        f50_behavior = (ok_bar and ok_no_flood and ok_layered and
+                        ok_no_false and ok_eslyric)
+        if not f50_behavior:
+            print(f'  F50 子项: bar={ok_bar} no_flood={ok_no_flood} layered={ok_layered} '
+                  f'no_false={ok_no_false} eslyric={ok_eslyric} out={_out50}')
+    finally:
+        sys.platform = _saved_pl50
+        if _saved_ct50 is not None:
+            sys.modules['ctypes'] = _saved_ct50
+        else:
+            sys.modules.pop('ctypes', None)
+except Exception as _e:
+    print('  F50 行为异常: %s' % _e)
+report('F50 V1.70：精准捞回歌词窗+排除哪吒式误判(最小化/有标题)',
+       f50_static and f50_behavior,
+       f'静态={f50_static} 行为={f50_behavior}')
+
+# ---------- F51 V1.71：切后台WGC停帧锁定WGC末帧，绝不退化PW ----------
+# 真机日志：视频窗切后台 → WGC 帧龄 0.0↔14s 横跳；14.2s 时 PW 兜底抓到
+# 错误合成表面(_is_blank 判不出)→ 投"上一个窗口"且与 WGC 帧交替 = 抖动。
+# V1.71：WGC 曾出帧(trusted)后，空窗期只复用 WGC 自己的末帧，PW 永久让位。
+f51_static = (
+    "if getattr(self, '_wgc_trusted', False):" in src and       # 停帧复用 WGC 末帧的条件
+    "'抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)'" in src and      # 新路径标记
+    'self._wgc_trusted = True' in src and                        # WGC出帧置trusted
+    'not getattr(self, \'_wgc_trusted\', False)' in src and      # PW仅在trusted=False
+    'self._wgc_trusted = False' in src and                       # 换窗口重置
+    'self._pw_has_frame = False' in src                          # PW缓存标记重置
+)
+f51_behavior = False
+_ct11_saved, _pl11_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct11 = types.ModuleType('ctypes')
+    gu11, gg11 = _U32Print(), _GDI()
+    fake_ct11.windll = types.SimpleNamespace(user32=gu11, gdi32=gg11)
+    fake_ct11.create_string_buffer = _RawBuf
+    fake_ct11.byref = lambda x: x
+    wt11 = types.ModuleType('ctypes.wintypes'); wt11.RECT = _Rect3
+    fake_ct11.wintypes = wt11
+    sys.modules['ctypes'] = fake_ct11
+    sys.platform = 'win32'
+
+    class _Clock11:
+        def __init__(self): self.t = 200.0
+        def time(self): self.t += 1.0; return self.t
+    ns11 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock11(),
+            '_is_layered_hwnd': lambda h: False,
+            '_WGC_LOCK': __import__('threading').Lock(),
+            '_WGC_STATE': {'frame': None, 'ts': 0.0}}
+    blank11 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank11)
+    exec(compile(blank11, '<f51-blank>', 'exec'), ns11)
+    ns11['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
+    cls11 = next(n for n in tree.body
+                 if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm11 = ast.Module(body=[cls11], type_ignores=[]); ast.fix_missing_locations(cm11)
+    # WGC 末帧=10（正确视频），PW 帧=90（错误的上一个窗口残影）
+    wgc11 = {'ready': True, 'fresh': True}
+    ns11['wgc_ensure'] = lambda h: 'ready' if wgc11['ready'] else 'failed'
+    # allow_stale=True 时即使无新鲜帧也返回 WGC 末帧(=10)
+    def _wgc11(*a, **k):
+        if k.get('allow_stale', False):
+            return np.full((3, 4, 3), 10, dtype=np.uint8)  # WGC 自己的末帧
+        return np.full((3, 4, 3), 10, dtype=np.uint8) if wgc11['fresh'] else None
+    ns11['wgc_get_frame'] = _wgc11
+    exec(compile(cm11, '<f51-cap>', 'exec'), ns11)
+
+    cap11 = ns11['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    paths11 = []
+    cap11._window_rect = lambda h: (0, 0, 4, 3)
+    cap11.rect_outside_screen = lambda r: False
+    cap11._diag_capture = lambda h, p, d='': paths11.append(p)
+    cap11._pw_retry_ts = 0.0
+    cap11._grab_printwindow = lambda h: np.full((3, 4, 3), 90, dtype=np.uint8)
+    cap11._wgc_trusted = False
+
+    # 场景1：WGC 出过帧 → trusted=True，走 WGC 主路径(=10)
+    wgc11['ready'] = True; wgc11['fresh'] = True
+    cap11._wgc_trusted = False; paths11.clear()
+    f1a = cap11.grab_window(88, anti_occlusion=True)
+    ok_trusted_set = (f1a is not None and int(f1a[0, 0, 0]) == 10 and
+                      getattr(cap11, '_wgc_trusted', False) is True)
+
+    # 场景2（V1.71 核心）：WGC 停帧(fresh=False)但会话健康 → 复用 WGC 末帧(=10)，
+    #        即便 PW 有错误帧(=90)也绝不退化到 PW → 画面不跳"上一个窗口"、不抖。
+    wgc11['ready'] = True; wgc11['fresh'] = False
+    cap11._pw_retry_ts = 0.0; paths11.clear()
+    f2a = cap11.grab_window(88, anti_occlusion=True)
+    ok_wgc_stale = (f2a is not None and int(f2a[0, 0, 0]) == 10 and
+                    '抗遮挡-WGC停帧复用WGC末帧' in ' '.join(paths11) and
+                    'PrintWindow兜底' not in ' '.join(paths11) and
+                    cap11._frame_kind == 'wgc')
+
+    # 场景3（换窗口重置）：换到新窗口 99，WGC 从未出帧 → PW 兜底(=90)可达，
+    #        验证 trusted 不跨窗继承（防 V1.63/64 串窗）。
+    wgc11['ready'] = False; wgc11['fresh'] = False
+    cap11._pw_retry_ts = 0.0; paths11.clear()
+    f3a = cap11.grab_window(99, anti_occlusion=True)
+    ok_switch_reset = (getattr(cap11, '_wgc_trusted', True) is False and
+                       f3a is not None and int(f3a[0, 0, 0]) == 90 and
+                       '抗遮挡-PrintWindow兜底' in paths11)
+
+    f51_behavior = ok_trusted_set and ok_wgc_stale and ok_switch_reset
+    if not f51_behavior:
+        print(f'  F51 子项: trusted_set={ok_trusted_set} wgc_stale={ok_wgc_stale} '
+              f'switch_reset={ok_switch_reset} paths={paths11}')
+except Exception as _e:
+    print('  F51 行为异常: %s' % _e)
+finally:
+    sys.platform = _pl11_saved
+    if _ct11_saved is not None:
+        sys.modules['ctypes'] = _ct11_saved
+    else:
+        sys.modules.pop('ctypes', None)
+report('F51 V1.71：切后台WGC停帧锁定末帧(不退化PW·根治显示上一窗口+抖动)',
+       f51_static and f51_behavior,
+       f'静态={f51_static} 行为={f51_behavior}')
+
+# ---------- F52 V1.72：trusted 锁定不得跨场景锁死超界 PW 重绘 ----------
+# 真机日志铁证：V1.71 的 _wgc_trusted=True 一旦置位，窗口移到桌面外后
+# WGC 抓 DWM 合成表面只给黑边/陈旧帧，PW 又被门禁挡住 → 冻结在移出前画面。
+# V1.72：trusted 门禁只作用于未超界；超界分支完全绕过 trusted，PW 优先。
+f52_static = (
+    "if not outside and wgc_ensure(hwnd) == 'ready':" in src and
+    'if outside:' in src and
+    "'抗遮挡-超界PW重绘主路径(V1.72)'" in src and
+    'not getattr(self, \'_wgc_trusted\', False)' in src and
+    'self._wgc_trusted = True' in src
+)
+f52_behavior = False
+_ct12_saved, _pl12_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct12 = types.ModuleType('ctypes')
+    gu12, gg12 = _U32Print(), _GDI()
+    fake_ct12.windll = types.SimpleNamespace(user32=gu12, gdi32=gg12)
+    fake_ct12.create_string_buffer = _RawBuf
+    fake_ct12.byref = lambda x: x
+    wt12 = types.ModuleType('ctypes.wintypes'); wt12.RECT = _Rect3
+    fake_ct12.wintypes = wt12
+    sys.modules['ctypes'] = fake_ct12
+    sys.platform = 'win32'
+
+    class _Clock12:
+        def __init__(self): self.t = 300.0
+        def time(self): self.t += 1.0; return self.t
+    ns12 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock12(),
+            '_is_layered_hwnd': lambda h: False,
+            '_WGC_LOCK': __import__('threading').Lock(),
+            '_WGC_STATE': {'frame': None, 'ts': 0.0}}
+    blank12 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank12)
+    exec(compile(blank12, '<f52-blank>', 'exec'), ns12)
+    ns12['_is_near_black_frame'] = lambda *a, **k: False  # V1.78: 旧测试不覆盖近黑拦截
+    cls12 = next(n for n in tree.body
+                 if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm12 = ast.Module(body=[cls12], type_ignores=[]); ast.fix_missing_locations(cm12)
+    # WGC 新鲜帧=10（视频），WGC 陈旧末帧=11；超界 PW 重绘帧=90（正确画面）
+    wgc12 = {'ready': True, 'fresh': True}
+    ns12['wgc_ensure'] = lambda h: 'ready' if wgc12['ready'] else 'failed'
+    def _wgc12(*a, **k):
+        if k.get('allow_stale', False):
+            return np.full((3, 4, 3), 11, dtype=np.uint8)
+        return np.full((3, 4, 3), 10, dtype=np.uint8) if wgc12['fresh'] else None
+    ns12['wgc_get_frame'] = _wgc12
+    exec(compile(cm12, '<f52-cap>', 'exec'), ns12)
+
+    cap12 = ns12['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    paths12 = []
+    cap12._window_rect = lambda h: (0, 0, 4, 3)
+    cap12._diag_capture = lambda h, p, d='': paths12.append(p)
+    cap12._pw_retry_ts = 0.0
+    cap12._grab_printwindow = lambda h: np.full((3, 4, 3), 90, dtype=np.uint8)
+    cap12._wgc_trusted = False
+
+    # 场景1：未超界 WGC 出帧 → trusted=True 且帧=10
+    cap12.rect_outside_screen = lambda r: False
+    wgc12['ready'] = True; wgc12['fresh'] = True
+    cap12._wgc_trusted = False; paths12.clear()
+    f1b = cap12.grab_window(77, anti_occlusion=True)
+    ok_trusted = (f1b is not None and int(f1b[0, 0, 0]) == 10 and
+                  getattr(cap12, '_wgc_trusted', False) is True)
+
+    # 场景2（V1.72 核心）：同窗口移到桌面外（超界=True），WGC 停帧但 trusted 仍 True，
+    #        PW 有效 → 必须走超界 PW 主路径(=90)，不能再复用 WGC 陈旧末帧(=11)。
+    cap12.rect_outside_screen = lambda r: True
+    wgc12['ready'] = True; wgc12['fresh'] = False
+    cap12._pw_retry_ts = 0.0; paths12.clear()
+    f2b = cap12.grab_window(77, anti_occlusion=True)
+    ok_outside_pw = (f2b is not None and int(f2b[0, 0, 0]) == 90 and
+                     '抗遮挡-超界PW重绘主路径(V1.72)' in paths12 and
+                     '抗遮挡-WGC停帧复用WGC末帧' not in ' '.join(paths12))
+
+    # 场景3：未超界 + WGC 停帧 + trusted=True → 仍复用 WGC 末帧(=11)，不走 PW
+    cap12.rect_outside_screen = lambda r: False
+    wgc12['ready'] = True; wgc12['fresh'] = False
+    cap12._pw_retry_ts = 0.0; paths12.clear()
+    f3b = cap12.grab_window(77, anti_occlusion=True)
+    ok_inside_stale = (f3b is not None and int(f3b[0, 0, 0]) == 11 and
+                       '抗遮挡-WGC停帧复用WGC末帧' in ' '.join(paths12) and
+                       '抗遮挡-PrintWindow兜底' not in ' '.join(paths12))
+
+    f52_behavior = ok_trusted and ok_outside_pw and ok_inside_stale
+    if not f52_behavior:
+        print(f'  F52 子项: trusted={ok_trusted} outside_pw={ok_outside_pw} '
+              f'inside_stale={ok_inside_stale} paths={paths12}')
+except Exception as _e:
+    print('  F52 行为异常: %s' % _e)
+finally:
+    sys.platform = _pl12_saved
+    if _ct12_saved is not None:
+        sys.modules['ctypes'] = _ct12_saved
+    else:
+        sys.modules.pop('ctypes', None)
+report('F52 V1.72：trusted不得锁死超界PW重绘(根治移出桌面外冻结)',
+       f52_static and f52_behavior,
+       f'静态={f52_static} 行为={f52_behavior}')
+
+# ---------- F53 V1.73：PC投屏视频源下拉支持输入文本模糊过滤 ----------
+f53_static = (
+    "state='normal', width=18, font=FONT" in src and       # 可编辑 Combobox
+    'def filter_capture_sources(sources, query):' in src and
+    'filter_capture_sources(_sources, _query)' in src and
+    "_SOURCE_COMBO.bind('<KeyRelease>', _on_source_key)" in src and
+    "_SOURCE_COMBO.bind('<Return>', _on_source_return)" in src and
+    "_SOURCE_COMBO.bind('<FocusOut>', _on_source_focusout)" in src and
+    # V1.76: 中文过滤根治——StringVar trace 主触发 + 移除 229 跳过 + 防递归守卫
+    "_var.trace_add('write', _on_source_var_write)" in src and
+    'def _on_source_var_write(*_args):' in src and
+    '_filt_guard' in src and
+    'keycode == 229' not in src and                        # 旧的一刀切跳过已移除
+    "[投屏过滤] 查询=%r 命中=%d/%d" in src and              # 诊断日志
+    'if 0 <= sel < len(_shown_sources):' in src and        # 过滤后用子集映射
+    's, label = _shown_sources[sel]' in src and
+    '_reset_source_filter(label)' in src and               # 选中后恢复完整列表
+    '_reset_source_filter()' in src                        # 刷新后恢复完整列表
+)
+f53_behavior = False
+try:
+    ns53 = {}
+    exec(compile(_f21_module('filter_capture_sources'),
+                 '<f53-filter>', 'exec'), ns53)
+    filt = ns53['filter_capture_sources']
+    srcs53 = [
+        ({'kind': 'monitor', 'index': 0, 'hwnd': 0, 'title': '全部屏幕'}, '全部屏幕'),
+        (None, '── 应用窗体 ──'),
+        ({'kind': 'window', 'index': 0, 'hwnd': 12345,
+          'title': '魔丸哪吒看多了，来看看真正的三坛海会大神！【AI全民制作人】'},
+         '窗体: 魔丸哪吒看多了，来看看真正的三坛海会大神！【AI全民…'),
+        ({'kind': 'window', 'index': 0, 'hwnd': 67890,
+          'title': 'foobar2000 - uie_eslyric'}, 'uie_eslyric_desktop_wnd_class'),
+        (None, '── 透明/工具窗体 ──'),
+        ({'kind': 'window', 'index': 0, 'hwnd': 54321,
+          'title': '未命名 - Chrome'}, '窗体: 未命名 - Chrome'),
+    ]
+    # 1) 空查询 → 原样返回（含分组分隔行）
+    ok_all = filt(srcs53, '') == srcs53
+    # 2) 中文关键词：显示标签被截断，靠完整 title 命中
+    r = filt(srcs53, '三坛海会')
+    ok_cn = len(r) == 1 and r[0][0]['hwnd'] == 12345
+    # 3) 大小写不敏感英文
+    r = filt(srcs53, 'CHROME')
+    ok_en = len(r) == 1 and r[0][0]['hwnd'] == 54321
+    # 4) 多关键词 AND（kind + hwnd）
+    r = filt(srcs53, 'window 12345')
+    ok_and = len(r) == 1 and r[0][0]['hwnd'] == 12345
+    # 5) 无匹配 → 空列表；有匹配时分隔行剔除
+    ok_none = filt(srcs53, '不存在的视频源') == []
+    r = filt(srcs53, '屏幕')
+    ok_sep = bool(r) and all(s is not None for s, _ in r)
+    # 6) hwnd 数字过滤
+    r = filt(srcs53, '67890')
+    ok_hwnd = len(r) == 1 and r[0][0]['hwnd'] == 67890
+
+    f53_behavior = (ok_all and ok_cn and ok_en and ok_and and
+                    ok_none and ok_sep and ok_hwnd)
+    if not f53_behavior:
+        print(f'  F53 子项: all={ok_all} cn={ok_cn} en={ok_en} and={ok_and} '
+              f'none={ok_none} sep={ok_sep} hwnd={ok_hwnd}')
+except Exception as _e:
+    print('  F53 行为异常: %s' % _e)
+report('F53 V1.73：投屏视频源下拉输入文本模糊过滤(多关键词AND/完整标题/hwnd)',
+       f53_static and f53_behavior,
+       f'静态={f53_static} 行为={f53_behavior}')
+
+# ---------- F54 V1.74：恢复后 COM5 反复"无法打开"死循环根治 ----------
+_pos54 = src.find("'[诊断] 未命中设备 Device_State=0'")
+_tail54 = src[_pos54:_pos54 + 320] if _pos54 >= 0 else ''
+f54_static = (
+    'def _close_stale_serial_for_rescan():' in src and
+    '    _close_stale_serial_for_rescan()\n' in src and   # Get_MSN_Device 开头调用
+    '重枚举前已释放旧串口句柄' in src and
+    '无法打开,请检查是否被其他程序占用' in src and
+    'type(_e).__name__, _e))' in src and                  # 失败日志带异常详情
+    'time.sleep(1)' in _tail54 and                        # 未命中分支退避
+    'time.sleep(0.1)' in src                              # 多端口间隔保留
+)
+f54_behavior = False
+try:
+    _node54 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and
+                   n.name == '_close_stale_serial_for_rescan')
+    _mod54 = ast.Module(body=[_node54], type_ignores=[])
+    ast.fix_missing_locations(_mod54)
+    _code54 = compile(_mod54, '<f54-close>', 'exec')
+
+    class _Ser54:
+        def __init__(self, name='COM5'):
+            self.name = name
+            self.closed = 0
+        def close(self):
+            self.closed += 1
+
+    class _BadSer54:
+        name = 'COM5'
+        def close(self):
+            raise RuntimeError('mock close boom')
+
+    def _run54(_obj):
+        _ns = {'ser': _obj, 'print': lambda *a, **k: None,
+               '_SER_LAST_PORT': ['COM5']}
+        exec(_code54, _ns)
+        _ns['_close_stale_serial_for_rescan']()   # 必须实际调用，不是只定义
+        return _ns
+
+    _s54 = _Ser54()
+    _ns_a = _run54(_s54)
+    ok_close = (_s54.closed == 1 and _ns_a['ser'] is None)
+    _ns_b = _run54(_BadSer54())
+    ok_ex = (_ns_b['ser'] is None)          # close 抛异常也不崩
+    _ns_c = _run54(None)
+    ok_none = (_ns_c['ser'] is None)        # 空句柄幂等
+
+    f54_behavior = ok_close and ok_ex and ok_none
+    if not f54_behavior:
+        print(f'  F54 子项: close={ok_close} ex={ok_ex} none={ok_none}')
+except Exception as _e:
+    print('  F54 行为异常: %s' % _e)
+report('F54 V1.74：重枚举前释放旧句柄+未命中退避1s(根治COM5无法打开死循环)',
+       f54_static and f54_behavior,
+       f'静态={f54_static} 行为={f54_behavior}')
+
+# ---------- F55 V1.74→V1.75：托盘右键「显示模式」一级菜单 + ✔标注 + 重复不切换 ----------
+f55_static = (
+    '_ID_MODE_BASE = 1010' in src and
+    'def _tray_set_mode_ui(idx):' in src and
+    # V1.75: 显示模式仍是一级菜单（V1.77 新增的电子计时 cascade 不影响本条）
+    "label=_mark + _name," in src and                     # V1.75: 一级菜单项带✔/空格
+    "'✔ ' if _i == _cur_mode else '  '" in src and        # V1.75: 当前模式✔标注
+    'if idx == State_machine:' in src and                  # V1.75: 重复选择拦截
+    "'[托盘] 已是当前模式【%s】，跳过重复切换'" in src and
+    'command=lambda _i=_i: _tray_set_mode_ui(_i)' in src and
+    '_ID_MODE_BASE <= cmd < _ID_MODE_BASE + len(STATE_NAMES)' in src and
+    'ui_call(_tray_set_mode_ui, cmd - _ID_MODE_BASE)' in src and
+    '显示模式/关于/退出' in src and
+    "'[托盘] 切换显示状态 => 【%s】'" in src
+)
+f55_behavior = False
+try:
+    _node55 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and
+                   n.name == '_tray_set_mode_ui')
+    _mod55 = ast.Module(body=[_node55], type_ignores=[])
+    ast.fix_missing_locations(_mod55)
+    _code55 = compile(_mod55, '<f55-mode>', 'exec')
+
+    class _Combo55:
+        def __init__(self): self.idx = -1
+        def current(self, i=None):
+            if i is not None:
+                self.idx = i
+            return self.idx
+
+    _cb55 = _Combo55()
+    _names55 = ['动图屏保', 'PC状态默认色', 'PC状态自选色', '电子相册',
+                '电子时钟', 'PC投屏', '电子计时']
+    _ns55 = {'print': lambda *a, **k: None, 'UI_STATE_COMBO': _cb55,
+             'STATE_NAMES': _names55,
+             'State_machine': -1, 'State_change': 0}
+    exec(_code55, _ns55)
+    _ns55['_tray_set_mode_ui'](5)       # PC投屏
+    ok_mode = (_ns55['State_machine'] == 5 and
+               _ns55['State_change'] == 1 and _cb55.idx == 5)
+    _ns55['_tray_set_mode_ui'](99)      # 越界索引不得改状态
+    ok_oob = (_ns55['State_machine'] == 5 and _cb55.idx == 5)
+    _ns55['_tray_set_mode_ui']('2')     # 字符串索引可转 int
+    ok_str = (_ns55['State_machine'] == 2 and _cb55.idx == 2)
+
+    # V1.75: 重复选择当前模式不再切换（State_change 保持 0，下拉不动）
+    _ns55['State_change'] = 0
+    _cb55.idx = 2
+    _ns55['_tray_set_mode_ui'](2)       # 当前已是模式2
+    ok_repeat = (_ns55['State_machine'] == 2 and _ns55['State_change'] == 0
+                 and _cb55.idx == 2)
+
+    f55_behavior = ok_mode and ok_oob and ok_str and ok_repeat
+    if not f55_behavior:
+        print(f'  F55 子项: mode={ok_mode} oob={ok_oob} str={ok_str} repeat={ok_repeat}')
+except Exception as _e:
+    print('  F55 行为异常: %s' % _e)
+report('F55 V1.74→V1.75：托盘显示模式一级菜单(✔标注+重复不切换+同步界面下拉)',
+       f55_static and f55_behavior,
+       f'静态={f55_static} 行为={f55_behavior}')
+
+# ---------- F56 V1.76：中文输入法过滤根治(StringVar trace 触发,不依赖 keycode) ----------
+# 根因：V1.73 的 <KeyRelease> 把 keycode==229 全跳过，而中文输入法所有按键
+# 都是 229 → 中文标题投屏源永远无法过滤。V1.76 改用 StringVar trace，输入
+# 法上屏必然修改变量，天然规避 keycode 判断。
+f56_static = (
+    "_var.trace_add('write', _on_source_var_write)" in src and
+    'def _on_source_var_write(*_args):' in src and
+    'if _filt_guard[0]:' in src and                        # 防递归
+    'root.after(10, _apply_source_filter)' in src and      # trace 内延迟过滤
+    'keycode == 229' not in src and                        # 彻底移除 229 跳过
+    # KeyRelease 注释里说明不再跳过 229（保留绑定作兜底）
+    'root.after(30, _apply_source_filter)' in src
+)
+# 行为：构造字符串变量 + trace 回调，验证中文输入(keycode=229 事件)经 trace 触发过滤
+f56_behavior = False
+try:
+    # 抽取 _on_source_var_write / _apply_source_filter / _reset_source_filter
+    # 需模拟闭包环境，直接在受限命名空间 exec 三个函数定义并注入上下文
+    _fns56 = []
+    for _nm in ('_reset_source_filter', '_apply_source_filter',
+                '_on_source_var_write', '_on_source_key'):
+        # 这些是 build_ui 内的嵌套函数，需从全 AST 递归查找
+        _fns56.append(next(n for n in ast.walk(tree)
+                           if isinstance(n, ast.FunctionDef) and n.name == _nm))
+
+    class _Var56:
+        """模拟 tk.StringVar：set() 触发注册的 trace 回调。"""
+        def __init__(self): self._v = ''; self._traces = []
+        def get(self): return self._v
+        def set(self, v):
+            self._v = v
+            for cb in self._traces: cb()      # 上屏/输入都会触发
+        def trace_add(self, mode, cb): self._traces.append(cb)
+
+    class _Combo56:
+        def __init__(self): self.values = []; self._var = None
+        def __setitem__(self, k, v):
+            if k == 'values': self.values = v
+
+    _var56 = _Var56()
+    _combo56 = _Combo56()
+    _root56_calls = []
+    class _Root56:
+        def after(self, ms, fn):
+            _root56_calls.append((ms, fn))
+    _root56 = _Root56()
+    _sources56 = [
+        ({'kind': 'window', 'hwnd': 1, 'title': '魔丸哪吒', 'kind2': 'w'}, '哪吒视频'),
+        ({'kind': 'window', 'hwnd': 2, 'title': '微信', 'kind2': 'w'}, '微信窗口'),
+    ]
+    # filter_capture_sources 由 F53 已验证，这里注入一个同语义的简化版
+    def _filter56(_srcs, q):
+        q = (q or '').strip().lower()
+        if not q: return list(_srcs)
+        return [(s, l) for s, l in _srcs
+                if q in (str(l) + ' ' + str(s.get('title', '')) + ' ' +
+                         str(s.get('hwnd', ''))).lower()]
+
+    _ns56 = {
+        'root': _root56, '_var': _var56, '_SOURCE_COMBO': _combo56,
+        '_sources': _sources56, 'filter_capture_sources': _filter56,
+        'print': lambda *a, **k: None,
+    }
+    # nonlocal 需要闭包作用域 → 用工厂函数提供 _shown_sources/_filt_guard 绑定
+    import textwrap as _tw56
+    _fn_src56 = '\n'.join(ast.unparse(f) for f in _fns56)
+    _wrap56 = ('def _factory():\n'
+               '    _shown_sources = list(_sources)\n'
+               '    _filt_guard = [False]\n'
+               + _tw56.indent(_fn_src56, '    ') + '\n'
+               '    return (_apply_source_filter, _reset_source_filter,\n'
+               '            _on_source_var_write, _on_source_key)\n')
+    exec(compile(_wrap56, '<f56-exec>', 'exec'), _ns56)
+    _af, _rsf, _osvw, _osk = _ns56['_factory']()
+
+    # 场景1：中文上屏 → StringVar 变化 → trace 回调注册延迟过滤
+    _var56.trace_add('write', _osvw)
+    _root56_calls.clear()
+    _var56.set('哪吒')                         # 模拟中文输入法上屏
+    ok_trace = any(fn is _af for _, fn in _root56_calls)
+    # 执行延迟的过滤，验证中文命中
+    for _, fn in list(_root56_calls):
+        if fn is _af:
+            fn()
+    ok_cn_hit = (len(_combo56.values) == 1 and '哪吒' in _combo56.values[0])
+
+    # 场景2：keycode==229 的 KeyRelease 事件不再被跳过（应注册过滤）
+    _root56_calls.clear()
+    class _Ev56: keycode = 229
+    _osk(_Ev56())
+    ok_229 = any(fn is _af for _, fn in _root56_calls)
+
+    # 场景3：程序重置设值时 _filt_guard 屏蔽 trace，不递归过滤
+    _root56_calls.clear()
+    _rsf('微信窗口')
+    ok_guard = not any(fn is _af for _, fn in _root56_calls)
+
+    f56_behavior = ok_trace and ok_cn_hit and ok_229 and ok_guard
+    if not f56_behavior:
+        print(f'  F56 子项: trace={ok_trace} cn_hit={ok_cn_hit} '
+              f'229={ok_229} guard={ok_guard}')
+except Exception as _e:
+    print('  F56 行为异常: %s' % _e)
+report('F56 V1.76：中文输入法过滤根治(StringVar trace+不跳过229+防递归)',
+       f56_static and f56_behavior,
+       f'静态={f56_static} 行为={f56_behavior}')
+
+# ---------- F57 V1.76：投屏源排除纯工具窗(WS_EX_TOOLWINDOW 非分层) ----------
+f57_static = (
+    'if is_tool and not is_layered:' in src and
+    "_skip('工具窗已排除')" in src and
+    # 分层窗保留（歌词窗依赖）——排除条件必须带 not is_layered
+    'tag = (\'【透明窗】\' if is_layered else' in src
+)
+# 行为：mock 一个纯工具窗(ex=TOOLWINDOW)、一个分层窗(ex=LAYERED)、一个 eslyric
+# 歌词窗，验证纯工具窗被排除、分层窗与歌词窗保留。
+f57_behavior = False
+try:
+    _TOOL = 0x00000080
+    _LAYER = 0x00080000
+    _wins57 = {
+        701: {'title': '纯工具窗', 'cls': 'SomeToolWnd', 'ex': _TOOL,
+              'rect': (100, 100, 500, 300), 'pid': 9101},        # 排除
+        702: {'title': '', 'cls': 'LyricsLayer', 'ex': _LAYER,
+              'rect': (0, 0, 600, 60), 'pid': 9102},             # 保留(分层窗)
+        703: {'title': '桌面歌词', 'cls': 'uie_eslyric_desktop_wnd_class',
+              'ex': 0, 'rect': (10, 10, 800, 50), 'pid': 9103},  # 保留(歌词白名单)
+    }
+    class _BUF57:
+        def __init__(self, n): self.value = ''
+    class _DWORD57:
+        def __init__(self): self.value = 0
+    class _RECT57:
+        def __init__(self): self.left = self.top = self.right = self.bottom = 0
+    class _U57:
+        def IsWindowVisible(self, h): return True
+        def GetWindowTextLengthW(self, h): return len(_wins57[h]['title'])
+        def GetWindowTextW(self, h, b, n): b.value = _wins57[h]['title']
+        def GetWindowThreadProcessId(self, h, p): p.value = _wins57[h]['pid']
+        def GetWindowRect(self, h, r):
+            l, t, rr, b = _wins57[h]['rect']
+            r.left, r.top, r.right, r.bottom = l, t, rr, b
+            return True
+        def GetClassNameW(self, h, b, n): b.value = _wins57[h]['cls']
+        def EnumWindows(self, cb, lp):
+            for h in _wins57: cb(h, lp)
+    class _Attr57:
+        def __init__(self, fn): self.fn = fn
+        def __call__(self, *a): return self.fn(*a)
+    _u57 = _U57()
+    _u57.GetWindowLongPtrW = _Attr57(lambda h, i: _wins57[h]['ex'])
+    _u57.GetWindowLongW = _Attr57(lambda h, i: _wins57[h]['ex'])
+    _fake57 = types.ModuleType('ctypes')
+    _fake57.windll = types.SimpleNamespace(user32=_u57)
+    _fake57.WINFUNCTYPE = lambda *a: (lambda f: f)
+    _fake57.create_unicode_buffer = _BUF57
+    _fake57.byref = lambda x: x
+    _fake57.c_void_p = type('c_void_p', (), {})
+    _fake57.sizeof = lambda t: 8 if t is _fake57.c_void_p else 4
+    _fake57.c_longlong = int
+    _fake57.c_int = int
+    _wt57 = types.ModuleType('ctypes.wintypes')
+    _wt57.BOOL, _wt57.HWND, _wt57.LPARAM = bool, int, int
+    _wt57.DWORD, _wt57.RECT, _wt57.LONG = _DWORD57, _RECT57, int
+    _fake57.wintypes = _wt57
+    _saved_ct57 = sys.modules.get('ctypes')
+    _saved_pl57 = sys.platform
+    sys.modules['ctypes'] = _fake57
+    sys.platform = 'win32'
+    try:
+        _consts57 = [n for n in tree.body if isinstance(n, ast.Assign) and
+                     any(isinstance(t, ast.Name) and t.id in
+                         ('WS_EX_LAYERED', 'WS_EX_TOOLWINDOW', 'WS_EX_NOACTIVATE',
+                          'GWL_EXSTYLE', '_SYS_WINDOW_CLASSES')
+                         for t in n.targets)]
+        _fns57 = [_f21_node(n) for n in
+                  ('_win_exstyle', '_win_class_name', '_win_process_name',
+                   'enumerate_windows')]
+        _m57 = ast.Module(body=_consts57 + _fns57, type_ignores=[])
+        ast.fix_missing_locations(_m57)
+        _ns57 = {'sys': sys, 'os': _os, 'print': lambda *a, **k: None,
+                 'time': _time, 'np': np}
+        exec(compile(_m57, '<f57-enum>', 'exec'), _ns57)
+        _out57 = dict(_ns57['enumerate_windows'](include_hidden=True))
+        ok_tool_excluded = 701 not in _out57             # 纯工具窗被排除
+        ok_layer_kept = 702 in _out57                    # 分层窗保留
+        ok_lyrics_kept = (703 in _out57 and
+                          _out57[703].startswith('【歌词窗】'))  # 歌词窗保留
+        f57_behavior = ok_tool_excluded and ok_layer_kept and ok_lyrics_kept
+        if not f57_behavior:
+            print(f'  F57 子项: tool={ok_tool_excluded} layer={ok_layer_kept} '
+                  f'lyrics={ok_lyrics_kept} out={_out57}')
+    finally:
+        sys.platform = _saved_pl57
+        if _saved_ct57 is not None:
+            sys.modules['ctypes'] = _saved_ct57
+        else:
+            sys.modules.pop('ctypes', None)
+except Exception as _e:
+    print('  F57 行为异常: %s' % _e)
+report('F57 V1.76：投屏源排除纯工具窗(分层窗/歌词窗保留)',
+       f57_static and f57_behavior,
+       f'静态={f57_static} 行为={f57_behavior}')
+
+# ---------- F58 V1.77：托盘「电子计时」二级菜单(开始/暂停/重置·子项无✔) ----------
+f58_static = (
+    '_ID_TIMER_START = 1020' in src and
+    '_ID_TIMER_PAUSE = 1021' in src and
+    '_ID_TIMER_RESET = 1022' in src and
+    'def _tray_timer_ui(op):' in src and
+    "m.add_cascade(label='电子计时', menu=_timer_menu)" in src and
+    "_timer_menu.add_command(label='开始', command=lambda: _tray_timer_ui('start'))" in src and
+    "_timer_menu.add_command(label='暂停', command=lambda: _tray_timer_ui('pause'))" in src and
+    "_timer_menu.add_command(label='重置', command=lambda: _tray_timer_ui('reset'))" in src and
+    # 子项无 ✔ 标注：开始/暂停/重置 的 label 是纯字面量（不同于显示模式的 _mark + _name）
+    "_timer_menu.add_command(label='开始'" in src and
+    "'✔ ' if _i == _cur_mode else '  '" in src and   # ✔ 仍只用于显示模式
+    "_MF_POPUP = 0x00000010" in src and               # Win32 二级菜单标志
+    "u.AppendMenuW(hmenu, _MF_POPUP | _MF_STRING, _sub, '电子计时')" in src and
+    "cmd in (_ID_TIMER_START, _ID_TIMER_PAUSE, _ID_TIMER_RESET)" in src and  # WM_COMMAND 路由
+    "'start', _ID_TIMER_PAUSE: 'pause'," in src
+)
+f58_behavior = False
+try:
+    _node58 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and n.name == '_tray_timer_ui')
+    _mod58 = ast.Module(body=[_node58], type_ignores=[])
+    ast.fix_missing_locations(_mod58)
+    _code58 = compile(_mod58, '<f58-timer>', 'exec')
+
+    _calls58 = []
+    _timer_calls = {'start': 0, 'pause': 0, 'reset': 0, 'switch': 0}
+    def _fake_start(h, m, s, c): _timer_calls['start'] += 1
+    def _fake_pause(): _timer_calls['pause'] += 1
+    def _fake_reset(): _timer_calls['reset'] += 1
+    class _Combo58:
+        def current(self, i=None): _timer_calls['switch'] += 1
+    _ns58 = {
+        'print': lambda *a, **k: None,
+        'timer_start': _fake_start, 'timer_pause': _fake_pause,
+        'timer_reset': _fake_reset,
+        'timer_sec_to_hms': lambda s: (0, 0, s),
+        'State_machine': 5, 'State_change': 0,        # 初始非电子计时模式
+        'UI_ROOT': object(), 'UI_STATE_COMBO': _Combo58(),
+        'TIMER_WIDGETS': [],                           # 无选择器 → h/m/s=0
+    }
+    exec(_code58, _ns58)
+
+    # 开始：非状态6 → 先切模式(State_machine=6) 再 timer_start
+    _ns58['_tray_timer_ui']('start')
+    ok_start = (_timer_calls['start'] == 1 and _ns58['State_machine'] == 6
+                and _timer_calls['switch'] == 1 and _ns58['State_change'] == 1)
+    # 暂停/重置：各自触发核心函数
+    _ns58['_tray_timer_ui']('pause')
+    _ns58['_tray_timer_ui']('reset')
+    ok_pr = (_timer_calls['pause'] == 1 and _timer_calls['reset'] == 1)
+    # 非法 op 不触发任何动作
+    _before = dict(_timer_calls)
+    _ns58['_tray_timer_ui']('bogus')
+    ok_oob = (_timer_calls == _before)
+    f58_behavior = ok_start and ok_pr and ok_oob
+    if not f58_behavior:
+        print(f'  F58 子项: start={ok_start} pr={ok_pr} oob={ok_oob} calls={_timer_calls}')
+except Exception as _e:
+    print('  F58 行为异常: %s' % _e)
+report('F58 V1.77：托盘电子计时二级菜单(开始/暂停/重置·子项无✔·非计时态先切模式)',
+       f58_static and f58_behavior,
+       f'静态={f58_static} 行为={f58_behavior}')
+
+# ---------- F59 V1.77→V1.78：窗口标题显示重构批次数（常量随批次递增）----------
+# 动态读取 REBUILD_COUNT 值，避免每次重构都要改测试断言
+import re as _re59
+_m59 = _re59.search(r'^REBUILD_COUNT\s*=\s*(\d+)', src, _re59.M)
+_rebuild_n = int(_m59.group(1)) if _m59 else -1
+f59_static = (
+    _rebuild_n >= 17 and                          # 常量存在且不小于引入时的 17
+    f'REBUILD_COUNT = {_rebuild_n}' in src and
+    'root.title(\'USB屏幕助手 V1.61 (重构%d次)  ·  60fps  ·  状态可选\' % REBUILD_COUNT)' in src and
+    'r12=V1.72' in src
+)
+f59_behavior = False
+try:
+    # 用 AST 定位 build_ui 里的 root.title 调用，求值其字符串拼接常量部分
+    _title_expr = None
+    for _n in ast.walk(tree):
+        if (isinstance(_n, ast.Call) and isinstance(_n.func, ast.Attribute)
+                and _n.func.attr == 'title' and _n.args):
+            _a = _n.args[0]
+            if isinstance(_a, ast.BinOp) and isinstance(_a.op, ast.Mod):
+                _title_expr = _a
+                break
+    # 字符串模板 + 当前 REBUILD_COUNT 值 → 实际标题
+    _tpl = ast.literal_eval(_title_expr.left) if _title_expr else ''
+    _rendered = _tpl % _rebuild_n
+    f59_behavior = (f'重构{_rebuild_n}次' in _rendered and
+                    'USB屏幕助手 V1.61' in _rendered
+                    and '60fps' in _rendered and '状态可选' in _rendered)
+    if not f59_behavior:
+        print(f'  F59 渲染标题: {_rendered!r} rebuild={_rebuild_n}')
+except Exception as _e:
+    print('  F59 行为异常: %s' % _e)
+report(f'F59 V1.77→V1.78：窗口标题显示重构批次数(REBUILD_COUNT={_rebuild_n}→重构{_rebuild_n}次)',
+       f59_static and f59_behavior,
+       f'静态={f59_static} 行为={f59_behavior}')
+
+# ---------- F60 V1.78：WGC 近黑帧拦截根治 PC投屏随机黑闪 ----------
+f60_static = (
+    'def _is_near_black_frame(frm, mean_th=12.0, bright_ratio_th=0.004):' in src and
+    'def _near_black_guard(frm):' in src and
+    '_near_black_streak < 3' in src and          # 孤立帧拦截、连续>=3放行
+    'self._near_black_streak = 0' in src and     # 正常帧清零 + 换窗口清零
+    "抗遮挡-WGC近黑帧拦截复用上一帧(V1.78)" in src and
+    # guard 挂在 WGC 两处返回点（主路径 + 停帧复用）
+    src.count('_near_black_guard(') >= 2 and
+    '_is_near_black_frame(frm)' in src and
+    'bright_ratio = float(np.mean(gray >= 90))' in src
+)
+f60_behavior = False
+try:
+    # 1) 抽取真实 _is_near_black_frame 函数
+    _nb_node = next(n for n in tree.body
+                    if isinstance(n, ast.FunctionDef) and n.name == '_is_near_black_frame')
+    _nb_mod = ast.Module(body=[_nb_node], type_ignores=[])
+    ast.fix_missing_locations(_nb_mod)
+    _nb_ns = {'np': np}
+    exec(compile(_nb_mod, '<f60-nearblack>', 'exec'), _nb_ns)
+    _isnb = _nb_ns['_is_near_black_frame']
+
+    # 近黑残影：整体均值低(5) + 零星亮点(1/大格) → 判近黑
+    _flash = np.full((40, 60, 3), 5, dtype=np.uint8)
+    _flash[0, 0] = 200                     # 零星亮点，max 很高但占比极低
+    ok_flash = _isnb(_flash) is True
+    # 纯黑 → 近黑
+    ok_pureblack = _isnb(np.zeros((40, 60, 3), dtype=np.uint8)) is True
+    # 正常亮帧 → 非近黑
+    ok_bright = _isnb(np.full((40, 60, 3), 128, dtype=np.uint8)) is False
+    # 夜景暗场：均值低但仍有一定比例高亮像素(灯光/字幕) → 不误伤
+    _night = np.full((40, 60, 3), 8, dtype=np.uint8)
+    _night[::5, ::5] = 180                 # 约 4% 高亮像素，超过 0.4% 阈值
+    ok_night = _isnb(_night) is False
+
+    # 2) _near_black_guard 连续计数语义（模拟闭包，用真实阈值逻辑）
+    _streak = {'n': 0}
+    def _guard(frm):
+        if not _isnb(frm):
+            _streak['n'] = 0
+            return False
+        _streak['n'] += 1
+        return _streak['n'] < 3
+    ok_g1 = _guard(_flash) is True         # 第1帧孤立黑闪 → 拦截
+    ok_g2 = _guard(_flash) is True         # 第2帧 → 仍拦截
+    ok_g3 = _guard(_flash) is False        # 第3帧 → 放行（真实暗场）
+    _guard(np.full((40, 60, 3), 128, dtype=np.uint8))  # 正常帧清零
+    ok_reset = (_streak['n'] == 0 and _guard(_flash) is True)  # 清零后首帧又拦截
+
+    f60_behavior = (ok_flash and ok_pureblack and ok_bright and ok_night and
+                    ok_g1 and ok_g2 and ok_g3 and ok_reset)
+    if not f60_behavior:
+        print(f'  F60 子项: flash={ok_flash} black={ok_pureblack} bright={ok_bright} '
+              f'night={ok_night} g1={ok_g1} g2={ok_g2} g3={ok_g3} reset={ok_reset}')
+except Exception as _e:
+    print('  F60 行为异常: %s' % _e)
+report('F60 V1.78：WGC近黑帧拦截根治黑闪(残影判定+孤立拦截+连续暗场放行+夜景不误伤)',
+       f60_static and f60_behavior,
+       f'静态={f60_static} 行为={f60_behavior}')
+
+# ---------- F61 V1.79：稳帧带宽保护(滑动平均+滞回+稳定期，根治帧率横跳) ----------
+f61_static = (
+    'def bandwidth_stable_fps(state, frame_len):' in src and
+    'BW_AVG_WINDOW' in src and 'BW_HYST_UP' in src and 'BW_HYST_DOWN' in src and
+    'BW_HOLD_FRAMES' in src and 'BW_DOWN_MARGIN' in src and 'BW_MIN_FPS' in src and
+    'new_fps, changed, reason = bandwidth_stable_fps(_bw_state, len(frame_data))' in src and
+    '_bw_state = ' in src and
+    'limiter.interval = 1.0 / cur_fps' in src and
+    # 旧的单帧突刺立即降帧逻辑必须彻底移除
+    'safe_fps = max(5, int(USB_CDC_BW / len(frame_data)))' not in src
+)
+f61_behavior = False
+try:
+    # 抽取真实 bandwidth_stable_fps 函数到独立命名空间执行
+    _f61_node = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == 'bandwidth_stable_fps')
+    _f61_src = ast.get_source_segment(src, _f61_node)
+    _f61_ns = {}
+    for _k in ('BW_AVG_WINDOW', 'BW_HYST_UP', 'BW_HYST_DOWN', 'BW_HOLD_FRAMES',
+               'BW_DOWN_MARGIN', 'BW_MIN_FPS', 'USB_CDC_BW', 'TARGET_FPS'):
+        _m = re.search(r'^%s\s*=\s*([0-9.]+)' % _k, src, re.M)
+        _f61_ns[_k] = float(_m.group(1)) if '.' in _m.group(1) else int(_m.group(1))
+    # MAX_FRAME_BYTES 是表达式 int(USB_CDC_BW / TARGET_FPS)，按同式求值
+    _f61_ns['MAX_FRAME_BYTES'] = int(_f61_ns['USB_CDC_BW'] / _f61_ns['TARGET_FPS'])
+    exec(compile(_f61_src, '<f61>', 'exec'), _f61_ns)
+    _bfps = _f61_ns['bandwidth_stable_fps']
+    _MAXB = _f61_ns['MAX_FRAME_BYTES']          # 15000
+    _HOLD = int(_f61_ns['BW_HOLD_FRAMES'])
+
+    # 场景1：单帧突刺(37KB,日志铁证)不应立即改帧率——8帧窗口平均被稀释到滞回区
+    st1 = {'window': [12000] * 7, 'fps': 40, 'hold': 0, 'avg_len': 0.0}  # 7帧健康帧长(低于预算)
+    _, _chg_spike, _ = _bfps(st1, 37000)         # 第8帧突刺 → 平均15125落在滞回中间区
+    ok_spike = (_chg_spike is False)
+
+    # 场景2：持续超预算(37KB连续)应降帧，且一次降到位到>=BW_MIN_FPS
+    # 注意：窗口填满过程中即触发降帧，故捕获首次 changed 事件而非末帧
+    st2 = {'window': [], 'fps': 60, 'hold': 0, 'avg_len': 0.0}
+    _fps2, _chg2, _r2 = 60, False, ''
+    for _ in range(10):
+        _f2, _c2, _r2t = _bfps(st2, 37000)
+        if _c2:                                  # 捕获首次降帧
+            _fps2, _chg2, _r2 = _f2, True, _r2t
+            break
+    ok_down = (_chg2 is True and _r2 == 'down' and
+               _f61_ns['BW_MIN_FPS'] <= _fps2 < 60)
+
+    # 场景3：降帧后稳定期锁定——紧接的突刺帧不再重复降帧
+    st3 = {'window': [], 'fps': 24, 'hold': _HOLD, 'avg_len': 0.0}
+    _fps3, _chg3, _ = _bfps(st3, 37000)
+    ok_hold = (_chg3 is False and _fps3 == 24 and st3['hold'] == _HOLD - 1)
+
+    # 场景4：滞回中间区(平均≈预算)不动——不升不降
+    st4 = {'window': [15000] * 8, 'fps': 40, 'hold': 0, 'avg_len': 0.0}
+    _fps4, _chg4, _ = _bfps(st4, 15000)
+    ok_hyst = (_chg4 is False and _fps4 == 40)
+
+    # 场景5：持续低于下阈值才升帧，且每次只+1并锁稳定期
+    st5 = {'window': [], 'fps': 30, 'hold': 0, 'avg_len': 0.0}
+    _fps5, _chg5, _r5 = 30, False, ''
+    for _ in range(10):
+        _f5, _c5, _r5t = _bfps(st5, int(_MAXB * 0.5))
+        if _c5:                                  # 捕获首次升帧
+            _fps5, _chg5, _r5 = _f5, True, _r5t
+            break
+    ok_up = (_chg5 is True and _r5 == 'up' and _fps5 == 31 and st5['hold'] == _HOLD)
+
+    # 场景6：日志序列回归——16KB↔37KB交替时帧率切换次数远少于旧逐帧逻辑
+    _seq = [16092, 16998, 26556, 36558, 26844, 28548, 29610, 30912,
+            31668, 32202, 34290, 35850, 36330, 37518, 35382, 24732]
+    st6 = {'window': [], 'fps': 60, 'hold': 0, 'avg_len': 0.0}
+    _changes6 = 0
+    for _L in _seq * 4:
+        _, _c6, _ = _bfps(st6, _L)
+        if _c6:
+            _changes6 += 1
+    # 旧逻辑几乎每帧都改帧率(≈64次)；新逻辑应显著收敛
+    ok_converge = (_changes6 <= 8)
+
+    f61_behavior = all((ok_spike, ok_down, ok_hold, ok_hyst, ok_up, ok_converge))
+    if not f61_behavior:
+        print(f'  F61 子项: spike={ok_spike} down={ok_down}({_fps2}fps) hold={ok_hold} '
+              f'hyst={ok_hyst} up={ok_up}({_fps5}fps) converge={ok_converge}({_changes6}次)')
+except Exception as _e:
+    print('  F61 行为异常: %s' % _e)
+report('F61 V1.79：稳帧带宽保护(滑动平均+滞回+稳定期，根治帧率横跳)',
+       f61_static and f61_behavior,
+       f'静态={f61_static} 行为={f61_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

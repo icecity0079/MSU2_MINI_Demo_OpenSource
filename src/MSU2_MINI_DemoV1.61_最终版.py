@@ -16,7 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
-修复批次 : V1.64（根治频闪:帧源黏性锁定WGC不切PW + 枚举放宽找全窗体;源码文件名沿用 V1.61）
+修复批次 : V1.79（真机七修：根治带宽保护帧率横跳导致的投屏随机闪/顿——日志铁证 帧长16KB↔37KB突变使旧逻辑在24↔55fps反复横跳；带宽决策改为滑动平均帧长+滞回双阈值+稳定期锁定，单帧突刺不再立即改帧率，帧率一次降到位后稳住;超时警告预算随当前帧率;源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -283,6 +283,13 @@ _ID_TRAY = 1                 # 托盘图标 ID
 _ID_RESTORE = 1001           # 菜单「恢复」命令 ID
 _ID_EXIT = 1002              # 菜单「退出」命令 ID
 _ID_ABOUT = 1003             # V1.61: 菜单「关于」命令 ID
+_ID_MODE_BASE = 1010         # V1.74: 「显示模式」子菜单命令 ID 起始（+0~6 对应 STATE_NAMES）
+_ID_TIMER_START = 1020       # V1.77: 托盘「电子计时」二级菜单命令 ID（开始/暂停/重置）
+_ID_TIMER_PAUSE = 1021
+_ID_TIMER_RESET = 1022
+# V1.77: 重构批次数——窗口标题显示，用于标记当前重构进度。
+# 与版本记录 V1.61rNN 的 NN 一致：V1.72=r12 … V1.79=r19。每次重构 +1。
+REBUILD_COUNT = 19
 # V1.61: 「关于」信息（完善者 / GitHub 地址）——集中为常量，发布前改这里即可
 # 完善者身份 + 开源仓库 + Release 下载页，程序内「关于」对话框完整展示。
 GITHUB_URL = 'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource'
@@ -306,6 +313,7 @@ _NIF_TIP = 0x00000004
 _NIM_ADD = 0x00000000
 _NIM_DELETE = 0x00000002
 _MF_STRING = 0x00000000
+_MF_POPUP = 0x00000010          # V1.77: Win32 后备菜单二级弹出标志
 _TPM_RIGHTBUTTON = 0x00000002
 _IDI_APPLICATION = 32512
 
@@ -395,6 +403,84 @@ def _tray_exit_ui():
     request_app_exit('托盘菜单退出')
 
 
+def _tray_set_mode_ui(idx):
+    """V1.75: 在 UI 线程执行——托盘「显示模式」一级菜单直选。
+
+    与界面「确认」按钮 `_on_confirm()` 等价：设置 State_machine + State_change，
+    并同步界面下拉，避免托盘切完模式后界面下拉显示旧值造成误解。
+
+    V1.75: 重复选择当前模式（idx == State_machine）直接返回——不写 State_change、
+    不动下拉，避免无意义的模式重绘/抖动。
+    """
+    global State_machine, State_change
+    try:
+        idx = int(idx)
+    except Exception:
+        return
+    if not (0 <= idx < len(STATE_NAMES)):
+        return
+    if idx == State_machine:                       # V1.75: 重复选择不再切换
+        print('[托盘] 已是当前模式【%s】，跳过重复切换' % STATE_NAMES[idx])
+        return
+    State_machine = idx
+    State_change = 1
+    try:
+        if UI_STATE_COMBO is not None:
+            UI_STATE_COMBO.current(idx)
+    except Exception:
+        pass
+    print('[托盘] 切换显示状态 => 【%s】' % STATE_NAMES[idx])
+
+
+def _tray_timer_ui(op):
+    """V1.77: 在 UI 线程执行——托盘「电子计时」二级菜单（开始/暂停/重置）。
+
+    复用界面计时器的核心函数 timer_start/pause/reset，行为与点界面按钮一致。
+    「开始」需要时间选择器 h/m/s 与倒计时标志，从 UI 控件读取；若当前不在
+    状态6(电子计时)，先切过去再操作，确保计时画面立即显示。
+    """
+    global State_machine, State_change
+    try:
+        if op == 'start':
+            # 读界面时间选择器值（正计时按界面逻辑强制从 0 起算）
+            h = m = s = 0
+            countdown = False
+            try:
+                # TIMER_WIDGETS 前三项固定为时/分/秒 Spinbox
+                if UI_ROOT is not None and len(TIMER_WIDGETS) >= 3:
+                    def _iv(_w):
+                        try:
+                            return int(_w.get()) if str(_w.get()).strip() else 0
+                        except Exception:
+                            return 0
+                    h, m, s = _iv(TIMER_WIDGETS[0]), _iv(TIMER_WIDGETS[1]), _iv(TIMER_WIDGETS[2])
+            except Exception:
+                pass
+            if State_machine != 6:
+                State_machine = 6
+                State_change = 1
+                try:
+                    if UI_STATE_COMBO is not None:
+                        UI_STATE_COMBO.current(6)
+                except Exception:
+                    pass
+            timer_start(h, m, s, countdown)
+            print('[托盘] 电子计时-开始: %02d:%02d:%02d' % (h, m, s))
+        elif op == 'pause':
+            timer_pause()
+            print('[托盘] 电子计时-暂停: %02d:%02d:%02d' %
+                  timer_sec_to_hms(timer_now_sec()))
+        elif op == 'reset':
+            timer_reset()
+            print('[托盘] 电子计时-重置: %02d:%02d:%02d' %
+                  timer_sec_to_hms(timer_now_sec()))
+        else:
+            return
+        State_change = 1     # 确保主循环刷新显示（暂停冻结后也要重绘一帧）
+    except Exception as _e:
+        print('[托盘] 电子计时操作 %s 失败: %s' % (op, _e))
+
+
 def _tk_tray_menu_ui(x, y):
     """V1.61: 在 UI 线程用 tkinter 原生菜单显示托盘菜单（中文渲染可靠）。
 
@@ -420,6 +506,23 @@ def _tk_tray_menu_ui(x, y):
                 pass
             _TK_TRAY_MENU = None
         m = tk.Menu(root, tearoff=0)
+        # V1.75: 「显示模式」改为一级菜单，直接列在「恢复」上方。
+        # 当前模式前加 ✔ 标注（非当前项用等宽空格对齐）；重复选择由
+        # _tray_set_mode_ui 内部拦截，不触发重绘。
+        # lambda 默认参数 _i=_i 绑定，避免循环结束后闭包全部指向最后一个值。
+        _cur_mode = State_machine if 0 <= State_machine < len(STATE_NAMES) else -1
+        for _i, _name in enumerate(STATE_NAMES):
+            _mark = '✔ ' if _i == _cur_mode else '  '
+            m.add_command(
+                label=_mark + _name,
+                command=lambda _i=_i: _tray_set_mode_ui(_i))
+        # V1.77: 「电子计时」二级菜单——开始/暂停/重置，子项无 ✔ 标注
+        # （与显示模式的 ✔ 当前态区分：计时动作是命令而非状态，无需标记选中）。
+        _timer_menu = tk.Menu(m, tearoff=0)
+        _timer_menu.add_command(label='开始', command=lambda: _tray_timer_ui('start'))
+        _timer_menu.add_command(label='暂停', command=lambda: _tray_timer_ui('pause'))
+        _timer_menu.add_command(label='重置', command=lambda: _tray_timer_ui('reset'))
+        m.add_cascade(label='电子计时', menu=_timer_menu)
         m.add_command(label='恢复', command=_tray_restore_ui)
         m.add_command(label='关于', command=_tray_about_ui)
         m.add_separator()
@@ -465,6 +568,19 @@ def _tray_show_win32_menu(hwnd, x=None, y=None):
                                      ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                      wintypes.HWND, ctypes.c_void_p]
         hmenu = u.CreatePopupMenu()
+        # V1.75: 后备菜单同样把 7 个显示模式作为一级菜单列在「恢复」上方，
+        # 当前模式前加 ✔ 标注（与主路径 tkinter 菜单一致）。
+        _cur_mode = State_machine if 0 <= State_machine < len(STATE_NAMES) else -1
+        for _i, _name in enumerate(STATE_NAMES):
+            _mark = '✔ ' if _i == _cur_mode else '  '
+            u.AppendMenuW(hmenu, _MF_STRING, _ID_MODE_BASE + _i, _mark + _name)
+        # V1.77: 「电子计时」二级菜单（开始/暂停/重置，子项无 ✔ 标注）
+        u.CreatePopupMenu.restype = wintypes.HMENU
+        _sub = u.CreatePopupMenu()
+        u.AppendMenuW(_sub, _MF_STRING, _ID_TIMER_START, '开始')
+        u.AppendMenuW(_sub, _MF_STRING, _ID_TIMER_PAUSE, '暂停')
+        u.AppendMenuW(_sub, _MF_STRING, _ID_TIMER_RESET, '重置')
+        u.AppendMenuW(hmenu, _MF_POPUP | _MF_STRING, _sub, '电子计时')
         u.AppendMenuW(hmenu, _MF_STRING, _ID_RESTORE, '恢复')
         u.AppendMenuW(hmenu, _MF_STRING, _ID_ABOUT, '关于')
         u.AppendMenuW(hmenu, _MF_STRING, _ID_EXIT, '退出')
@@ -582,6 +698,14 @@ def _tray_thread_main():
                     ui_call(_tray_about_ui)
                 elif cmd == _ID_EXIT:
                     ui_call(_tray_exit_ui)
+                elif _ID_MODE_BASE <= cmd < _ID_MODE_BASE + len(STATE_NAMES):
+                    # V1.74: 后备菜单的显示模式命令 → 回投 UI 线程切换
+                    ui_call(_tray_set_mode_ui, cmd - _ID_MODE_BASE)
+                elif cmd in (_ID_TIMER_START, _ID_TIMER_PAUSE, _ID_TIMER_RESET):
+                    # V1.77: 后备菜单的电子计时命令 → 回投 UI 线程
+                    ui_call(_tray_timer_ui, {
+                        _ID_TIMER_START: 'start', _ID_TIMER_PAUSE: 'pause',
+                        _ID_TIMER_RESET: 'reset'}[cmd])
                 return 0
             if msg == 0x0002:   # WM_DESTROY
                 u.PostQuitMessage(0)
@@ -628,7 +752,7 @@ def _tray_thread_main():
         # V1.61: 用任务栏 exe 图标，而非系统默认空白图标
         nid.hIcon, _icon_src = _tray_load_taskbar_icon(u, shell, hinst)
         _tray_diag('托盘图标来源=%s hIcon=%s' % (_icon_src, nid.hIcon))
-        nid.szTip = 'MSU2 MINI Demo 点击恢复/关于/退出'
+        nid.szTip = 'MSU2 MINI Demo 点击恢复/显示模式/关于/退出'
         ok = shell.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
         _tray_diag('Shell_NotifyIconW(NIM_ADD)=%s err=%s hIcon=%s' % (
             ok, ctypes.get_last_error(), nid.hIcon))
@@ -639,7 +763,7 @@ def _tray_thread_main():
             return
 
         _TRAY['status'] = 'ready'
-        _tray_diag('STATUS=READY 托盘图标已创建（点击图标弹 恢复/退出）')
+        _tray_diag('STATUS=READY 托盘图标已创建（点击图标弹 恢复/显示模式/关于/退出）')
 
         msg = wintypes.MSG()
         while u.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
@@ -857,6 +981,19 @@ USB_CDC_BW = 900000                          # CH32X033 USB Full Speed CDC 保�
 MAX_FRAME_BYTES = int(USB_CDC_BW / TARGET_FPS)   # 60fps 预算 15000 B/帧
 CAPTURE_BACKEND = 'auto'                     # auto | dxcam | mss
 
+# V1.79 稳帧带宽保护：真机日志铁证——帧长在 16KB~37KB 间随画面复杂度突变，
+# 旧逻辑对每个超预算帧立即 safe_fps=900000/帧长 降帧，帧长一降又逐帧 +1 回升，
+# 导致帧率在 24↔55fps 反复横跳，屏幕出现随机闪/顿。改为滑动平均 + 滞回 + 稳定期：
+#   • 用最近 N 帧平均帧长判断，单帧突刺不立即改帧率；
+#   • 降帧/升帧用双阈值滞回，中间区保持不动；
+#   • 每次调整后锁定 hold_frames 帧不重复调整，杜绝锯齿。
+BW_AVG_WINDOW = 8           # 滑动平均窗口(帧)
+BW_HYST_UP = 0.70           # 平均帧长低于 0.70*预算才升帧(留足余量)
+BW_HYST_DOWN = 1.15         # 平均帧长高于 1.15*预算才降帧(容忍单帧突刺)
+BW_DOWN_MARGIN = 0.85       # 降帧目标留 15% 带宽余量，一次降到位不逐步降
+BW_HOLD_FRAMES = 90         # 调整后稳定期帧数(~1.5s@60fps)，防帧率锯齿
+BW_MIN_FPS = 20             # 降帧下限(旧逻辑 max(5) 过低，5fps 画面必卡)
+
 # 投屏来源选择状态（线程安全：UI 线程写、采集线程读）
 _DISPLAY_LOCK = threading.Lock()
 _selected_monitor = 1          # mss.monitors 索引: 0=全部屏幕合成, 1=主屏, 2=虚拟屏...
@@ -1050,13 +1187,15 @@ def enumerate_windows(include_hidden=True):
     高度偏小（歌词条常 30~70px）。旧版用「无标题直接跳过」+「高<80 判小窗」
     两道规则把它们挡在列表外。
 
-    过滤规则：
-      1) 不可见 / 系统壳类名 / 本程序自身窗口 → 跳过
-      2) 普通窗口（有标题、非工具窗）：宽>=120 且 高>=80 → 加入
-      3) 隐藏窗（工具窗|分层窗|无标题窗）：include_hidden=True 时加入，
-         宽>=40 且 高>=20；标题用「进程名·类名」兜底，加 【透明窗】/【工具窗】
-         前缀 + hwnd 尾号区分；label 以 【 开头，供 UI 分组识别。
-      4) 按 hwnd 去重(非标题)；最多 80 个，避免下拉爆炸。
+    过滤规则（V1.65 收紧）：
+      1) 系统壳类名 / 本程序自身窗口 → 跳过
+      2) 普通窗口：必须可见 + 有标题，宽>=60 且 高>=40 → 加入
+      3) 浮窗（仅 WS_EX_LAYERED 分层窗 / WS_EX_TOOLWINDOW 工具窗）：
+         include_hidden=True 时加入，宽>=40 且 高>=20，且需有标题或可识别
+         进程名；加 【透明窗】/【工具窗】 前缀 + hwnd 尾号区分。
+         V1.64 曾把"不可见/无标题"也算隐藏窗候选，真机后台大量匿名窗口
+         涌入下拉 → V1.65 移除该规则，根治"隐藏窗口过多"。
+      4) 按 hwnd 去重(非标题)；最多 100 个，避免下拉爆炸。
     V1.62: 旧版按标题去重会丢掉同名的不同窗口(多个资源管理器/Chrome 窗口)；
            且 callback 异常静默 pass、整体异常返回空列表，导致用户点"刷新"
            有时拿不到桌面窗体列表。现改为按 hwnd 去重、跳过原因统计、异常
@@ -1066,6 +1205,7 @@ def enumerate_windows(include_hidden=True):
     if sys.platform != 'win32':
         return []
     skipped = {}                      # V1.62: 跳过原因统计，替代静默 pass
+    _no_title_diag = []               # V1.69: 无标题窗诊断样本(最多20条)
 
     def _skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -1081,9 +1221,6 @@ def enumerate_windows(include_hidden=True):
         def _cb(hwnd, _lparam):
             try:
                 visible = bool(user32.IsWindowVisible(hwnd))
-                if not visible and not include_hidden:
-                    _skip('不可见')
-                    return True
                 cls = _win_class_name(hwnd)
                 if cls in _SYS_WINDOW_CLASSES and cls != '#32770':
                     # V1.64: #32770 是对话框类，大量真实应用主窗口（设置/播放器）
@@ -1114,29 +1251,95 @@ def enumerate_windows(include_hidden=True):
                 ex = _win_exstyle(hwnd)
                 is_tool = bool(ex & WS_EX_TOOLWINDOW)
                 is_layered = bool(ex & WS_EX_LAYERED)
-                # V1.64: 不可见窗口(IsWindowVisible=False)也算隐藏窗候选——
-                # 真机上 eslyric 暂停/最小化、工具窗在切桌面时会短暂不可见，
-                # 旧版一律 skip 导致"刷新找不到窗体"。include_hidden 时纳入。
-                is_hidden = (not visible) or is_tool or is_layered or (not title)
+                # V1.65 收紧隐藏窗（修复"隐藏窗口过多"）：
+                # V1.64 把 (not visible) 和 (not title) 也算隐藏窗候选，真机上
+                # 系统后台几百个不可见/无标题窗口全部涌进下拉。真正有价值的
+                # "隐藏窗"只有两类：分层窗(WS_EX_LAYERED，eslyric 歌词窗)和
+                # 工具窗(WS_EX_TOOLWINDOW)。且要求具备可识别标识（标题或进程名），
+                # 纯无标题 + 无进程名的匿名不可见窗口一律跳过。
+                # V1.70「控制过滤此类应用」：已知歌词应用类名白名单。
+                #   真机日志确认 foobar2000 eslyric 插件窗口类名含 uie_eslyric_*
+                #   （desktop_wnd_class 桌面歌词 / ctrlbar_wnd_class 控制栏）。
+                #   这类窗口无条件归入歌词窗（不受标题/最小化/分层标志影响），
+                #   与下方"有标题普通窗不判歌词条"形成闭环：歌词应用进歌词窗，
+                #   哪吒等正常视频窗回落普通【应用窗体】。
+                is_lyrics_app = ('eslyric' in cls.lower())
+                if is_lyrics_app:
+                    _pn = _win_process_name(hwnd)
+                    _parts = [p for p in (_pn, cls) if p]
+                    _base = title or '·'.join(_parts) or '歌词应用'
+                    found.append((int(hwnd),
+                                  f'【歌词窗】{_base} #{int(hwnd) & 0xFFFF}'))
+                    return True
 
-                if is_hidden:
+                is_float = is_tool or is_layered
+                if is_float:
                     if not include_hidden:
-                        _skip('隐藏窗未纳入')
+                        _skip('浮窗未纳入')
                         return True
-                    if w < 40 or h < 20:      # 隐藏窗放宽下限，仍滤掉 1px 占位窗
-                        _skip('隐藏窗过小')
+                    # V1.76: 纯工具窗(WS_EX_TOOLWINDOW 且非 WS_EX_LAYERED)作用不大，
+                    # 真机日志里这类窗口大量涌入投屏源下拉(100 个塞满)。eslyric
+                    # 歌词窗由上方 is_lyrics_app 白名单单独捞回、横条歌词窗由下方
+                    # is_lyrics_bar 捞回，均不依赖纯工具窗路径，故这里直接排除。
+                    # 分层窗(WS_EX_LAYERED)保留——可能是透明歌词条(V1.67 核心需求)。
+                    if is_tool and not is_layered:
+                        _skip('工具窗已排除')
+                        return True
+                    # 分层/工具窗放宽尺寸下限（歌词条常 30~70px）
+                    if w < 40 or h < 20:
+                        _skip('浮窗过小')
                         return True
                     pn = _win_process_name(hwnd)
                     parts = [p for p in (pn, cls) if p]
+                    if not title and not parts:
+                        _skip('浮窗无标识')
+                        return True
                     base = title or '·'.join(parts) or '窗口'
-                    tag = ('【透明窗】' if is_layered else
-                           ('【工具窗】' if is_tool else
-                            ('【隐藏窗】' if not visible else '【无标题】')))
+                    tag = ('【透明窗】' if is_layered else '【工具窗】')
                     label = f'{tag}{base} #{int(hwnd) & 0xFFFF}'
                     found.append((int(hwnd), label))
                 else:
-                    # V1.64: 普通窗尺寸门槛 120×80 → 60×40。真机上小工具窗、
-                    # 固定面板（如媒体控制条 80×50）被旧门槛挡掉，用户"找不到"。
+                    # 普通窗：V1.65 恢复"必须可见 + 有标题"。
+                    # V1.64 允许不可见/无标题普通窗导致列表爆炸。
+                    #
+                    # V1.69 精准捞回 eslyric 桌面歌词条：
+                    #   真机反馈"eslyric 窗口还是显示不出来"——eslyric 桌面歌词
+                    #   是没有标题的横条窗，且部分版本不带 WS_EX_LAYERED/TOOLWINDOW，
+                    #   于是落入本分支被"无标题"一刀切掉。歌词条的几何特征极鲜明：
+                    #   宽远大于高(>=3 倍)、高度 20~120px。只捞满足该特征且带
+                    #   类名/进程名的窗，系统后台匿名小窗/全屏窗都不满足，不会重现
+                    #   V1.64 的隐藏窗暴增。用【歌词窗】前缀归入透明/工具分组并
+                    #   自动开启歌词黑底。
+                    #
+                    # V1.70 真机修正（用户："哪吒那个是正常窗体，不应显示在歌词窗口中"）：
+                    #   哪吒是 1795x1050 的正常视频窗(有标题)。真机在某帧被最小化，
+                    #   矩形退化为 (-32000,-32000,276,45)——-32000 是 Windows 最小化
+                    #   哨兵坐标，而 276x45 恰好命中 V1.69 横条规则 → 误标【歌词窗】→
+                    #   自动开歌词黑底 → 视频被当歌词合成/净化 → 画面丢失。
+                    #   两道保险：① 最小化/超界矩形(left<=-30000 or top<=-30000)不判歌词条；
+                    #   ② 有标题=正常窗体(真歌词条 eslyric 无标题、用类名做标签)，不判歌词条。
+                    #   这样哪吒回落到普通窗分支→【应用窗体】→V1.68 抗遮挡 WGC 主路径。
+                    _minimized = (r.left <= -30000 or r.top <= -30000)
+                    is_lyrics_bar = (
+                        not _minimized and not title
+                        and w >= 100 and 20 <= h <= 120 and w >= h * 3
+                    )
+                    if is_lyrics_bar:
+                        pn = _win_process_name(hwnd)
+                        parts = [p for p in (pn, cls) if p]
+                        base = '·'.join(parts) or '歌词窗'
+                        label = f'【歌词窗】{base} #{int(hwnd) & 0xFFFF}'
+                        found.append((int(hwnd), label))
+                        return True
+                    if not visible or not title:
+                        # V1.69 诊断：记录被"无标题"挡掉的窗口特征，真机若仍
+                        # 找不到某个歌词窗，可直接看日志里的类名/进程/尺寸。
+                        if len(_no_title_diag) < 20:
+                            _pn = _win_process_name(hwnd)
+                            _no_title_diag.append(
+                                f'{cls[:18]}|{_pn[:18]}|{w}x{h}|vis={int(visible)}')
+                        _skip('普通窗不可见或无标题')
+                        return True
                     if title == 'Program Manager' or w < 60 or h < 40:
                         _skip('普通窗过小/桌面')
                         return True
@@ -1153,6 +1356,8 @@ def enumerate_windows(include_hidden=True):
 
     if skipped:
         print(f'窗体枚举跳过统计: {skipped}')
+    if _no_title_diag:
+        print(f'无标题窗诊断(找歌词窗用,类|进程|尺寸|可见): {_no_title_diag}')
 
     seen, out = set(), []
     for hwnd, title in found:
@@ -1163,9 +1368,9 @@ def enumerate_windows(include_hidden=True):
             continue
         seen.add(hwnd)
         out.append((hwnd, title))
-        # V1.64: 上限 80 → 200。多窗口桌面（浏览器标签窗/IDE/资源管理器一堆）
-        # 时旧上限会截断，后开的窗口排在 EnumWindows 尾部而"找不到"。
-        if len(out) >= 200:
+        # V1.65: 上限 200 → 100。V1.64 为"找全窗体"提到 200，配合隐藏窗
+        # 放宽导致下拉爆炸；收紧隐藏窗候选后 100 足够覆盖正常多窗口桌面。
+        if len(out) >= 100:
             break
     if out:
         enumerate_windows._last = list(out)
@@ -1176,8 +1381,13 @@ def enumerate_capture_sources(mss_module=None, include_hidden=True):
     """统一枚举投屏源 -> [(source, label), ...]。
 
     source 为 dict(kind,index,hwnd,title,lyrics)；窗体分组前插入 source=None 的
-    分隔行，UI 选择时跳过。下拉直接显示 label。include_hidden=False 时只列普通
-    有标题窗体（旧契约，供回归测试）。
+    分隔行，UI 选择时跳过。下拉直接显示 label。
+
+    V1.67: include_hidden 默认恢复 True——V1.66 改成 False 导致"显示不出透明
+    的窗体程序"（eslyric 分层歌词窗等被挡在下拉之外），这是用户最早的核心
+    需求。V1.65 的收紧逻辑仍保留：只有分层窗(WS_EX_LAYERED)/工具窗
+    (WS_EX_TOOLWINDOW)且带标题或可识别进程名才算浮窗，匿名浮窗跳过、上限100，
+    不会重现 V1.64 的浮窗暴增。普通窗体仍必须可见+有标题。
     """
     out = []
     try:
@@ -1208,6 +1418,34 @@ def enumerate_capture_sources(mss_module=None, include_hidden=True):
     return out
 
 
+def filter_capture_sources(sources, query):
+    """V1.73: 按输入文本对投屏源做模糊过滤 -> [(source, label), ...]。
+
+    规则：
+      - 查询词按空白拆成多个关键词，全部命中才算匹配（AND 关系）。
+      - 关键词不区分大小写，按子串匹配：显示标签 / 完整窗口标题 / hwnd / kind。
+        窗体显示标签被截断到 36 字，匹配完整 title 才能搜到标题后半段。
+      - 无查询词时原样返回（保留分组分隔行）；有查询词时剔除分隔行。
+    """
+    q = (query or '').strip().lower()
+    if not q:
+        return list(sources)
+    terms = [t for t in q.split() if t]
+    out = []
+    for s, lab in sources:
+        if s is None:                      # 分组分隔行：过滤时通常无意义
+            continue
+        hay = ' '.join((
+            str(lab or ''),
+            str(s.get('title') or ''),
+            str(s.get('hwnd') or ''),
+            str(s.get('kind') or ''),
+        )).lower()
+        if all(t in hay for t in terms):
+            out.append((s, lab))
+    return out
+
+
 def bring_window_to_front(hwnd):
     """选中窗体投屏时把目标窗口置前，保证按矩形抓到的是该窗体本身。"""
     if sys.platform != 'win32':
@@ -1235,8 +1473,9 @@ _WGC_LOCK = threading.Lock()
 _WGC_FIRST_FRAME_GRACE = 3.0
 # V1.64 频闪根治：WGC 帧源黏性时长。WGC 出过帧后，空窗期在这段时间内一律
 # 复用上一帧、不切 PrintWindow（两者内容/尺寸不同会逐帧交替 = 频闪）。
-# 超过该时长仍无 WGC 帧才认定 WGC 失联、允许降级到 PW。
-_WGC_STICK_SEC = 6.0
+# V1.68: 移除 V1.64/V1.66 的帧源锁定常量（黏性锁 / PW 锁定时长）——
+# 真机日志证明"锁定"会饿死另一个帧源（PW 锁死 WGC / WGC 旧帧锁死 PW）。
+# 新策略：每帧先试 WGC 新鲜帧，PW 仅兜底且不锁定，谁新鲜用谁。
 _WGC_STATE = {
     'ctrl': None,            # CaptureControl
     'hwnd': 0,
@@ -1504,6 +1743,47 @@ class FrameLimiter:
         self.next_t += self.interval
 
 
+def bandwidth_stable_fps(state, frame_len):
+    """V1.79 稳帧带宽决策：滑动平均 + 滞回 + 稳定期，替代逐帧突刺降帧。
+
+    state 是调用方持有的可变 dict，字段：
+        'window'    : 最近 BW_AVG_WINDOW 帧的帧长列表
+        'fps'       : 当前帧率
+        'hold'      : 剩余稳定期帧数（>0 时不调整，防锯齿）
+        'avg_len'   : (输出) 当前滑动平均帧长，供诊断打印
+
+    返回 (new_fps, changed, reason)：
+        reason ∈ '' / 'down' / 'up'；单帧突刺被平均吸收时 changed=False。
+    纯函数式设计（只读写 state），便于行为级回归测试脱离 GUI 验证。
+    """
+    win = state.setdefault('window', [])
+    win.append(frame_len)
+    if len(win) > BW_AVG_WINDOW:
+        del win[0]
+    avg_len = sum(win) / float(len(win))
+    state['avg_len'] = avg_len
+
+    hold = state.get('hold', 0)
+    if hold > 0:
+        state['hold'] = hold - 1
+        return state['fps'], False, ''
+
+    cur = state['fps']
+    # 降帧：平均帧长持续高于上阈值；一次降到位并留余量，避免台阶式下滑
+    if avg_len > MAX_FRAME_BYTES * BW_HYST_DOWN:
+        safe = max(BW_MIN_FPS, int(USB_CDC_BW * BW_DOWN_MARGIN / max(1, avg_len)))
+        if safe < cur:
+            state['fps'] = safe
+            state['hold'] = BW_HOLD_FRAMES
+            return safe, True, 'down'
+    # 升帧：平均帧长持续低于下阈值才缓慢回升（每稳定期 +1），杜绝 24↔55 横跳
+    elif avg_len < MAX_FRAME_BYTES * BW_HYST_UP and cur < TARGET_FPS:
+        state['fps'] = min(TARGET_FPS, cur + 1)
+        state['hold'] = BW_HOLD_FRAMES
+        return state['fps'], True, 'up'
+    return cur, False, ''
+
+
 def to_rgb565_fast(rgb):
     """numpy 向量化 RGB565：(r>>3)<<11 | (g>>2)<<5 | (b>>3)，输出 int 列表逐字节等价"""
     a = np.asarray(rgb, dtype=np.uint16)
@@ -1638,7 +1918,7 @@ def sanitize_lyrics_frame(rgb):
 
 
 def _is_blank(frm):
-    """判断抓到的帧是否几乎全黑。
+    """判断抓到的帧是否几乎全黑（纯黑，max<=8）。
 
     PrintWindow 对 Chrome/视频/游戏等硬件加速窗口常返回一片黑，这是最主要的
     失败特征；用整帧最大亮度 <=8 判定。纯黑主题但带文字的窗口 max 会很高，
@@ -1650,6 +1930,41 @@ def _is_blank(frm):
         return bool(np.max(frm) <= 8)
     except Exception:
         return True
+
+
+def _is_near_black_frame(frm, mean_th=12.0, bright_ratio_th=0.004):
+    """V1.78: 识别 WGC 抓硬件加速视频偶发的"近黑合成表面"无效帧。
+
+    背景（真机黑闪根因）：WGC 抓 DXVA 硬件加速视频窗，在转场/关键帧切换瞬间
+    会推一帧"几乎全黑但零星亮点"的合成表面——max 可能到 20~80（光标、边框、
+    解压残影等零星像素），故 `_is_blank` 的 `max<=8` 判不出，被当有效帧投到
+    LCD → 整屏黑一下，下一帧 WGC 恢复又亮 → 视频播放中随机黑闪。
+
+    判据（双条件同时满足才判近黑，尽量不误伤真实暗场视频）：
+      1) 整帧灰度均值 < mean_th（默认 12/255）——真实夜景/暗场均值通常更高；
+      2) 高亮像素占比(gray>=90) < bright_ratio_th（默认 0.4%）——真实暗场
+         有灯光/字幕/人物轮廓，高亮占比远高于此；近黑残影只有零星几点。
+
+    注：此函数只判"单帧像不像近黑残影"，是否拦截由调用方按连续帧计数决定
+    （孤立 1~2 帧拦截复用上一帧，连续 >=3 帧视为真实暗场放行，避免夜景卡死）。
+    """
+    if frm is None or not hasattr(frm, 'size') or frm.size == 0:
+        return True
+    try:
+        a = frm
+        if getattr(a, 'ndim', 0) == 3 and a.shape[2] >= 3:
+            gray = (a[:, :, 0].astype(np.float32) * 0.114 +
+                    a[:, :, 1].astype(np.float32) * 0.587 +
+                    a[:, :, 2].astype(np.float32) * 0.299)
+        else:
+            gray = a.astype(np.float32)
+        mean_v = float(np.mean(gray))
+        if mean_v >= mean_th:
+            return False
+        bright_ratio = float(np.mean(gray >= 90))
+        return bright_ratio < bright_ratio_th
+    except Exception:
+        return False
 
 
 class DisplayCapture:
@@ -1766,7 +2081,11 @@ class DisplayCapture:
         return left < vx or top < vy or right > vr or bottom > vb
 
     def _diag_capture(self, hwnd, path, detail=''):
-        """V1.61 去抖抓屏路径诊断：同一(hwnd,path)每 3 秒最多一条，避免刷屏。"""
+        """V1.68 去抖抓屏路径诊断：同一(hwnd,path)每 3 秒最多一条，避免刷屏。
+
+        V1.68 新增 WGC 帧状态（帧龄/是否有帧）——真机日志曾出现"WGC 启动成功
+        但帧从未被取用"却看不出原因，加此字段后可一锤定音判断 WGC 推没推帧。
+        """
         try:
             now = time.time()
             log = self.__dict__.setdefault('_diag_ts', {})
@@ -1776,7 +2095,14 @@ class DisplayCapture:
             log[key] = now
             rect = self._window_rect(hwnd)
             out = self.rect_outside_screen(rect) if rect else None
-            print(f'[抓屏诊断] hwnd={hwnd} 路径={path} 矩形={rect} 超界={out} {detail}')
+            # WGC 帧状态：无帧 / 帧龄 X.Xs（帧龄大=WGC 停推，正解是转 PW）
+            with _WGC_LOCK:
+                _wfrm = _WGC_STATE.get('frame')
+                _wts = _WGC_STATE.get('ts', 0.0)
+            _wstat = ('WGC无帧' if _wfrm is None or _wts <= 0
+                      else f'WGC帧龄={now - _wts:.1f}s')
+            print(f'[抓屏诊断] hwnd={hwnd} 路径={path} 矩形={rect} 超界={out} '
+                  f'{_wstat} {detail}')
         except Exception:
             pass
 
@@ -1852,11 +2178,14 @@ class DisplayCapture:
           绝不因"静止/过期"丢帧。矩形抓屏仅作最后兜底且检测超界，
           超界直接返回 None（让上层保留上一帧），不抓黑边。
 
-        anti_occlusion=True(普通窗体)路径（V1.63：绝不回退矩形抓屏）：
-            • 超界：1) PrintWindow(0.12s) → 2) WGC(allow_stale) → 3) 复用上一帧/None
-            • 未超界：1) WGC(allow_stale) → 2) PrintWindow(0.12s) → 3) 复用上一帧/None
+        anti_occlusion=True(普通窗体)路径（V1.68 根治：WGC 新鲜帧主路径）：
+            • 超界/未超界统一：1) WGC(allow_stale=False,max_age=2.5 新鲜帧) →
+              2) PrintWindow(0.12/0.15s 兜底,不锁定) → 3) 复用上一帧/None
           矩形抓屏仅在 anti_occlusion=False 时使用；抗遮挡开启时抓矩形会抓到
-          遮挡窗口的画面，这正是用户反馈「被遮挡无法正常显示」的真正根因。
+          遮挡窗口的画面。历史两次"单一帧源饿死另一个"：V1.63/64 是 WGC 旧帧
+          (allow_stale=True)+黏性锁饿死 PW；V1.65/66 反过来 PW 锁定 2s +
+          _is_blank 判不出视频窗陈旧帧而饿死 WGC（真机日志铁证）。V1.68 回到
+          WGC 主路径但禁用 allow_stale，PW 仅兜底且不锁定，每帧先试 WGC。
 
         lyrics_black=True(歌词专用)路径：动态读 GWL_EXSTYLE 识别分层窗强制进入。
             1) 窗口不可见/最小化 → 全黑帧
@@ -1877,8 +2206,16 @@ class DisplayCapture:
 
             # ---------- 歌词黑底专用路径 ----------
             if lyrics_black:
+                # V1.67: 切后台/最小化不再直接黑帧。
+                #   真机"切后台丢失画面"命中此分支——歌词窗切后台后 IsIconic
+                #   或 IsWindowVisible=False 时旧版直接投全黑帧，画面丢失。
+                #   改为先复用该窗上一帧（内容滞后但保持可见），完全没有帧才黑底。
                 if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
-                    self._diag_capture(hwnd, 'lyrics-隐藏黑帧')
+                    _last = self.__dict__.get('_last_lyrics_frame')
+                    if _last is not None and self.__dict__.get('_last_lyrics_hwnd', 0) == int(hwnd):
+                        self._diag_capture(hwnd, 'lyrics-隐藏复用上一帧')
+                        return _last
+                    self._diag_capture(hwnd, 'lyrics-隐藏黑帧(无上一帧)')
                     return self._black_frame()
                 # 1) WGC：allow_stale——移出屏幕后静止也复用最后一帧，不黑屏
                 if wgc_ensure(hwnd) == 'ready':
@@ -1887,6 +2224,7 @@ class DisplayCapture:
                         composed = compose_lyrics_black(bgra)
                         if composed is not None:
                             self._last_lyrics_frame = sanitize_lyrics_frame(composed)
+                            self._last_lyrics_hwnd = int(hwnd)
                             self._diag_capture(hwnd, 'lyrics-WGC-BGRA')
                             return self._last_lyrics_frame
                     frm = wgc_get_frame(max_age=6.0, allow_stale=True)
@@ -1894,6 +2232,7 @@ class DisplayCapture:
                         composed = compose_lyrics_black(frm)
                         if composed is not None:
                             self._last_lyrics_frame = sanitize_lyrics_frame(composed)
+                            self._last_lyrics_hwnd = int(hwnd)
                             self._diag_capture(hwnd, 'lyrics-WGC-RGB')
                             return self._last_lyrics_frame
                 # 2) PrintWindow：节流重试，不永久拉黑
@@ -1905,6 +2244,7 @@ class DisplayCapture:
                         composed = compose_lyrics_black(frm)
                         if composed is not None:
                             self._last_lyrics_frame = sanitize_lyrics_frame(composed)
+                            self._last_lyrics_hwnd = int(hwnd)
                             self._diag_capture(hwnd, 'lyrics-PrintWindow')
                             return self._last_lyrics_frame
                 # 3) 都拿不到：V1.62 先复用上一帧，绝不闪黑；完全没有才黑底
@@ -1949,64 +2289,167 @@ class DisplayCapture:
                     return self._last_window_frame
                 return None
 
-            # V1.64 频闪根治：帧源黏性（frame-source stickiness）。
-            # 旧版每帧都"WGC 优先，无帧就 PW"——WGC 会话重启/首帧空窗期间，
-            # 0.12s 节流的 PW 频繁返回 PrintWindow 帧，与 WGC 帧内容/尺寸不同，
-            # 两者逐帧交替 => 用户看到频闪。
-            # 新版：以 _frame_kind 记住上次成功的帧源；一旦 WGC 出过帧，就锁定
-            # 在 WGC（空窗期复用上一帧，绝不切 PW），直到 WGC 连续 _WGC_STICK_MS
-            # 无帧才允许切到 PW；PW 一旦成功也锁定，避免逐帧在两源间横跳。
+            def _near_black_guard(frm):
+                """V1.78: WGC 近黑帧拦截——返回 True 表示当前帧应被拦截复用上一帧。
+
+                连续近黑帧计数 _near_black_streak：
+                  • 1~2 帧（孤立黑闪）→ 拦截，调用方复用上一帧，不写缓存；
+                  • >=3 帧（真实暗场/夜景）→ 放行，避免真实暗场永久卡在旧帧。
+                正常帧清零计数。只对 WGC 帧调用（PW/歌词路径不经过此守卫）。
+                """
+                if not _is_near_black_frame(frm):
+                    self._near_black_streak = 0
+                    return False
+                self._near_black_streak = getattr(self, '_near_black_streak', 0) + 1
+                return self._near_black_streak < 3
+
+            # V1.68 抗遮挡根治（真机日志铁证，推翻 V1.65/66 的 PW 主路径）：
+            #
+            # 用户投的是视频窗（「哪吒真人AI重制版」= 硬件加速 DXVA 窗口）。
+            # 真机日志显示：
+            #   "WGC 抗遮挡已启动: hwnd=133452"          ← WGC 会话启动成功
+            #   抓屏路径全是 抗遮挡-PrintWindow主路径 / PW锁定-节流间隙复用
+            #   ← 一条 "WGC新鲜帧兜底" 都没有，WGC 帧从未被取用！
+            # 根因：V1.66 让 PW 主路径 + PW 锁定 2s 霸占帧源，而 _is_blank 只判
+            #   max<=8（全黑），判不出视频窗"非全黑但陈旧/错误"的 PW 帧 → PW
+            #   一直被当成有效，锁定态永远复用 PW 旧帧，WGC 兜底分支（仅 PW 失败
+            #   ≥2s 才进）永远轮不到。这是第二次"单一帧源饿死另一个"（第一次是
+            #   V1.63/64 的 WGC 旧帧饿死 PW）。真正能抓视频实时内容、抗遮挡的
+            #   WGC（逆向档案第六十章结论）被彻底饿死 → 用户"还是不显示"。
+            #
+            # V1.68 新策略——回到 WGC 主路径，但绝不重蹈 V1.63/64 覆辙：
+            #   1) WGC 新鲜帧主路径：allow_stale=False + max_age=2.5，只取真正在
+            #      推的新帧；视频播放时 WGC 持续推帧 → 实时内容（也抗遮挡）；
+            #      V1.63/64 的 bug 是 allow_stale=True 复用旧帧，这次明确禁用。
+            #   2) PW 降为兜底：仅 WGC 无新鲜帧时用；不锁定、不饿死 WGC，每帧都
+            #      先试 WGC。这样 WGC 恢复推帧立刻切回，不会永久卡在 PW。
+            #   3) 都无帧 → 复用同一窗口上一帧，绝不抓矩形（那是遮挡物）。
+            #
+            # 新增 WGC 帧龄诊断：下次日志能直接看出 WGC 到底有没有在推帧，
+            #   一锤定音，不再靠猜。
             if getattr(self, '_frame_kind_hwnd', 0) != int(hwnd):
-                # 换窗口：重置帧源黏性与 PW 计时
+                # 换窗口：重置帧源状态与 PW 计时
                 self._frame_kind_hwnd = int(hwnd)
                 self._frame_kind = ''
                 self._frame_kind_ts = now
                 self._pw_retry_ts = 0.0
+                # V1.71: 换窗口必须清空 WGC 可信标记与 PW 帧缓存。
+                # 否则新窗口会继承旧窗口的 trusted 凭据，空窗期复用旧窗末帧
+                # 造成串窗（V1.63/64 教训）。
+                self._wgc_trusted = False
+                self._pw_has_frame = False
+                # V1.78: 近黑帧连续计数清零（换窗口不继承上一窗口的黑闪判定）
+                self._near_black_streak = 0
 
             if anti_occlusion:
-                kind = getattr(self, '_frame_kind', '')
-                _stick_sec = globals().get('_WGC_STICK_SEC', 6.0)
-                wgc_stick = (now - getattr(self, '_frame_kind_ts', 0.0)) < _stick_sec
+                # V1.71 真机三修（"切后台显示上一个窗口 + 抖动"根治）：
+                #   真机日志铁证——WGC 帧龄在 0.0s ↔ 14s 间反复横跳：
+                #     帧龄 0.0s → 抗遮挡-WGC主路径（正确视频画面）
+                #     帧龄 2.5~11.7s → 复用上一帧（WGC 间歇停帧，静止但正确）
+                #     帧龄 14.2s → 抗遮挡-PrintWindow兜底  ← ★罪魁
+                #   视频窗(硬件加速 DXVA)切后台后 WGC 间歇停帧，V1.68 的 PW 兜底
+                #  趁虚而入：PrintWindow 对这类窗口返回的是"陈旧/错误合成表面"
+                #   （非全黑，_is_blank 只判 max<=8 识别不出），被当成有效帧缓存，
+                #   于是投到 LCD 的就是"上一个窗口/桌面残影"；下一帧 WGC 恢复又切回
+                #   正确帧 → 帧源在 WGC/PW 间横跳 = 用户所见"显示上一个窗口 + 抖动"。
+                #
+                #   V1.71 核心：一旦某窗口 WGC 曾成功推过帧(_wgc_trusted=True)，
+                #   就把 WGC 锁定为唯一可信帧源——空窗期只复用 WGC 自己的末帧，
+                #   绝不退化到 PW。PW 仅在 WGC 从未成功过的窗口(如 foobar 那种
+                #   "Failed to convert item to GraphicsCaptureItem")才当兜底。
+                #   与 V1.64 黏性锁的本质区别：V1.64 用 allow_stale=True 复用旧帧
+                #   饿死了 PW；本版 WGC 新鲜帧优先级不变，只在 WGC 自己停帧的空档
+                #   复用 WGC 末帧(同源同尺寸，不闪不跳)，从不让 PW 污染缓存链。
+                # V1.72: WGC 新鲜帧主路径仅用于【未超界】——超界时 WGC 抓 DWM
+                # 合成表面是黑边/陈旧帧，必须在下方超界分支里让 PW 优先。
+                if not outside and wgc_ensure(hwnd) == 'ready':
+                    frm = wgc_get_frame(max_age=2.5, allow_stale=False)
+                    if frm is not None and not _is_blank(frm):
+                        # V1.78: 近黑合成表面拦截——孤立黑帧复用上一帧不投出。
+                        if _near_black_guard(frm):
+                            held = _reuse_last('抗遮挡-WGC近黑帧拦截复用上一帧(V1.78)')
+                            if held is not None:
+                                return held
+                            # 无上一帧可复用：不投黑帧，返回 None 让上层保留 LCD 画面
+                            self._diag_capture(hwnd, '抗遮挡-WGC近黑帧无缓存不投(V1.78)')
+                            return None
+                        self._frame_kind = 'wgc'
+                        self._frame_kind_ts = now
+                        # WGC 出过帧 → 该窗口锁定 WGC 为唯一可信源
+                        self._wgc_trusted = True
+                        self._pw_has_frame = False
+                        return _cache(frm, '抗遮挡-WGC主路径')
 
+                    # WGC 会话健康但暂时无新鲜帧：若本窗口已锁定 WGC，只复用
+                    # WGC 自己的末帧（allow_stale=True，同源同尺寸，绝不碰 PW）。
+                    if getattr(self, '_wgc_trusted', False):
+                        stale = wgc_get_frame(max_age=1e9, allow_stale=True)
+                        if stale is not None and not _is_blank(stale):
+                            # V1.78: 停帧复用的末帧也可能是近黑残影，同样拦截
+                            if _near_black_guard(stale):
+                                held = _reuse_last('抗遮挡-WGC停帧近黑拦截复用(V1.78)')
+                                if held is not None:
+                                    return held
+                                self._diag_capture(hwnd, '抗遮挡-WGC停帧近黑无缓存不投(V1.78)')
+                                return None
+                            self._frame_kind = 'wgc'
+                            self._frame_kind_ts = now
+                            return _cache(
+                                stale,
+                                '抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)')
+
+                # V1.72 真机四修（"移到桌面外后冻结在移出前画面"根治）：
+                #   真机日志铁证——窗口移到桌面外(超界=True)后路径全是
+                #     "抗遮挡-WGC主路径(超界)" + "抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)"，
+                #   帧龄 2.5→5.5→8.6s，画面冻结在移出去之前。
+                #   根因：WGC 抓 DWM 合成表面，窗口移出屏幕后那部分 DWM 不再合成，
+                #     WGC 帧是黑边/陈旧表面；V1.61 早就用真机日志证实"超界应 PW 优先
+                #     (PrintWindow 让应用重绘整窗，与屏幕位置无关)"。V1.68 重构抗遮挡
+                #     路径时丢了"超界反转优先级"，V1.71 又把 PW 全局锁死 → 超界只能
+                #     复用 WGC 陈旧末帧 → 冻结。
+                #   修复：按超界分流——超界走 PW 优先(不受 trusted 门禁)，
+                #     未超界保持 V1.71 的 WGC trusted 锁定(防切后台 PW 抓错)。
                 if outside:
-                    # 超界：PrintWindow 优先（唯一能抓屏幕外整窗的路径，V1.54 结论）
-                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
+                    # ===== 超界分支：PrintWindow 优先（V1.61 真机结论）=====
+                    _pw_gap = 0.12
+                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= _pw_gap:
                         self._pw_retry_ts = now
-                        frm = self._grab_printwindow(hwnd)
-                        if frm is not None and not _is_blank(frm):
+                        _p = self._grab_printwindow(hwnd)
+                        if _p is not None and not _is_blank(_p):
                             self._frame_kind = 'pw'
                             self._frame_kind_ts = now
-                            return _cache(frm, '超界-PrintWindow优先')
-                    # PW 无帧/全黑：WGC 回退
+                            self._pw_has_frame = True
+                            return _cache(_p, '抗遮挡-超界PW重绘主路径(V1.72)')
+                    # PW 无有效帧 → WGC 新鲜帧回退（超界时 WGC 可能是黑边，仅兜底）
                     if wgc_ensure(hwnd) == 'ready':
-                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
-                        if frm is not None:
-                            self._frame_kind = 'wgc'
-                            self._frame_kind_ts = now
-                            return _cache(frm, '超界-WGC回退')
-                else:
-                    # 未超界：WGC 优先（抗遮挡，抓窗口真实纹理）
-                    if wgc_ensure(hwnd) == 'ready':
-                        frm = wgc_get_frame(max_age=6.0, allow_stale=True)
-                        if frm is not None:
-                            self._frame_kind = 'wgc'
-                            self._frame_kind_ts = now
-                            return _cache(frm, '普通-WGC')
-                    # V1.64 频闪根治：WGC 出过帧且在黏性期内 → 复用上一帧，
-                    # 绝不切 PW（WGC 帧与 PW 帧内容/尺寸不同，交替即频闪）。
-                    if kind == 'wgc' and wgc_stick:
-                        held = _reuse_last('普通-WGC空窗-锁定复用上一帧')
-                        if held is not None:
-                            return held
-                    # WGC 从未成功或失联超时：PW 回退（节流 0.5s 降 GDI 抖动）
-                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.5:
-                        self._pw_retry_ts = now
-                        frm = self._grab_printwindow(hwnd)
+                        frm = wgc_get_frame(max_age=2.5, allow_stale=False)
                         if frm is not None and not _is_blank(frm):
+                            self._frame_kind = 'wgc'
+                            self._frame_kind_ts = now
+                            return _cache(frm, '抗遮挡-WGC回退(超界)')
+                    held = _reuse_last('抗遮挡-超界全路径失败复用上一帧')
+                    if held is not None:
+                        return held
+                    self._diag_capture(hwnd, '抗遮挡-超界无帧无缓存')
+                    return None
+
+                # ===== 未超界分支：V1.71 WGC trusted 锁定 =====
+                # 3) PrintWindow 兜底：仅 WGC 从未成功推过帧的窗口才启用。
+                #    一旦 _wgc_trusted=True 本分支永久让位，杜绝 PW 错误帧污染。
+                if not getattr(self, '_wgc_trusted', False):
+                    _pw_gap = 0.15
+                    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= _pw_gap:
+                        self._pw_retry_ts = now
+                        _p = self._grab_printwindow(hwnd)
+                        if _p is not None and not _is_blank(_p):
                             self._frame_kind = 'pw'
                             self._frame_kind_ts = now
-                            return _cache(frm, '普通-PrintWindow')
-                # WGC/PW 都无帧：绝不回退矩形抓屏（会抓到遮挡物）。
+                            self._pw_has_frame = True
+                            return _cache(_p, '抗遮挡-PrintWindow兜底')
+
+                # 4) 末路：复用同一窗口上一帧，绝不回退矩形抓屏（会抓到遮挡物）。
+                #    注意此缓存链此时只会被 WGC 帧写入（PW 已被挡在门外），
+                #    不会再出现 V1.71 之前 PW 错误帧污染"上一帧"的情况。
                 held = _reuse_last('抗遮挡-复用上一帧(绝不抓遮挡物)')
                 if held is not None:
                     return held
@@ -2057,6 +2500,8 @@ def capture_loop_60fps():
     init_display_capture(CAPTURE_BACKEND)
     limiter = FrameLimiter(TARGET_FPS)
     cur_fps = TARGET_FPS
+    # V1.79 稳帧带宽保护状态（滑动平均 + 滞回 + 稳定期）
+    _bw_state = {'window': [], 'fps': TARGET_FPS, 'hold': 0, 'avg_len': 0.0}
     last_src = get_capture_source()
     _slow_warn_n = [0]   # 单帧超时警告去抖：前3次全打，之后每50次1条，避免刷屏淹没诊断日志
     _win_missing_n = [0] # 目标窗体失效提示去抖：每100帧1条，避免刷屏
@@ -2122,22 +2567,27 @@ def capture_loop_60fps():
             continue
 
         dt = (time.perf_counter() - t0) * 1000
-        if dt > FRAME_INTERVAL * 1000:
+        _budget_ms = 1000.0 / cur_fps   # V1.79: 预算随当前稳态帧率，降帧后不再误报超时
+        if dt > _budget_ms:
             _slow_warn_n[0] += 1
             if _slow_warn_n[0] <= 3 or _slow_warn_n[0] % 50 == 0:
-                print(f'警告: 单帧处理 {dt:.1f}ms 超出 {FRAME_INTERVAL*1000:.1f}ms 预算'
-                      f'(第{_slow_warn_n[0]}次, 已去抖)')
+                print(f'警告: 单帧处理 {dt:.1f}ms 超出 {_budget_ms:.1f}ms 预算'
+                      f'(稳态{cur_fps}fps·第{_slow_warn_n[0]}次, 已去抖)')
 
-        # 自适应带宽保护：帧长 * fps <= USB_CDC_BW
-        if len(frame_data) > MAX_FRAME_BYTES:
-            safe_fps = max(5, int(USB_CDC_BW / len(frame_data)))
-            if safe_fps < cur_fps:
-                cur_fps = safe_fps
-                limiter.interval = 1.0 / cur_fps
-                print(f'带宽保护: 帧长{len(frame_data)}B, 降帧至{cur_fps}fps')
-        elif cur_fps < TARGET_FPS and len(frame_data) < MAX_FRAME_BYTES * 0.8:
-            cur_fps = min(TARGET_FPS, cur_fps + 1)
+        # V1.79 稳帧带宽保护：滑动平均帧长 + 滞回双阈值 + 稳定期。
+        # 旧逻辑对每个超预算帧立即改帧率，帧长 16KB↔37KB 突变时帧率在
+        # 24↔55fps 横跳 → 屏幕随机闪/顿（真机日志铁证）。新逻辑只在平均
+        # 帧长持续越过阈值且稳定期结束后才调整一次，杜绝帧率锯齿。
+        new_fps, changed, reason = bandwidth_stable_fps(_bw_state, len(frame_data))
+        if changed:
+            cur_fps = new_fps
             limiter.interval = 1.0 / cur_fps
+            if reason == 'down':
+                print(f'带宽保护: 平均帧长{_bw_state["avg_len"]:.0f}B(单帧{len(frame_data)}B), '
+                      f'降帧至{cur_fps}fps 稳定{BW_HOLD_FRAMES}帧(V1.79)')
+            elif reason == 'up':
+                print(f'带宽恢复: 平均帧长{_bw_state["avg_len"]:.0f}B, '
+                      f'升帧至{cur_fps}fps 稳定{BW_HOLD_FRAMES}帧(V1.79)')
 
 
 # ---- Get_Photo_Path1 ----
@@ -2808,6 +3258,37 @@ def _ser_try_reconnect():
         Device_State = 0
         _SER_FAIL_STREAK[0] = 0
         return False
+
+
+def _close_stale_serial_for_rescan():
+    """V1.74: 重新枚举前释放旧串口句柄，根治"COM5无法打开"死循环。
+
+    真机日志铁证（恢复后）：
+        [诊断] 探测端口 COM5
+        COM5无法打开,请检查是否被其他程序占用
+        [诊断] 枚举结束 当前ser=COM5      ← ser 仍指向旧对象，句柄从未释放
+        [诊断] 未命中设备 Device_State=0
+        （同一组 4 行重复上百次）
+    旧句柄仍被本进程持有 → 再次 serial.Serial(COM5) 必然报端口占用 →
+    Device_State 永远回不到 1。
+
+    与 _ser_fail 的"绝不 close"铁律不冲突：那是单次读写瞬时失败（USB CDC
+    切模式时 ClearCommError），close 会让句柄永久失效；这里是设备已判定
+    断联、准备重新枚举，旧句柄已无价值，必须释放才能重新打开同一 COM 口。
+    """
+    global ser
+    try:
+        if ser is not None:
+            _p = getattr(ser, 'name', _SER_LAST_PORT[0] or '?')
+            try:
+                ser.close()
+            except Exception as _e:
+                print('[串口容错] 重枚举前关闭旧句柄异常 port=%s %s: %s' % (
+                    _p, type(_e).__name__, _e))
+            ser = None
+            print('[串口容错] 重枚举前已释放旧串口句柄 port=%s' % _p)
+    except Exception:
+        pass
 
 
 # ---- SER_Write ----
@@ -4241,7 +4722,8 @@ def UI_Page():
     global UI_BURN_WIDGETS, UI_BURN_VISIBLE, _SOURCE_COMBO, _SOURCE_BTN
     global UI_ROOT, _UI_RUNNING, Show_W, Show_H, TIMER_WIDGETS
     root = tk.Tk()
-    root.title('USB屏幕助手 V1.61  ·  60fps  ·  状态可选')
+    # V1.77: 标题显示当前重构批次数，标记重构进度（r12=V1.72 … r17=V1.77）
+    root.title('USB屏幕助手 V1.61 (重构%d次)  ·  60fps  ·  状态可选' % REBUILD_COUNT)
     size_show = pyautogui.size()
     Show_X = int(size_show.width / 2) - int(Show_W / 2)
     Show_Y = int(size_show.height / 2) - int(Show_H / 2)
@@ -4438,8 +4920,10 @@ def UI_Page():
         _labels = [lab for _, lab in _sources]
 
     _var = tk.StringVar()
+    # V1.73: 改为可编辑(state='normal')——用户可在框内输入文本模糊过滤视频源，
+    # 输入后候选列表实时收窄，点击候选项或回车即切换投屏源（见下方过滤链）。
     _SOURCE_COMBO = ttk.Combobox(root, textvariable=_var, values=_labels,
-                                 state='readonly', width=18, font=FONT)
+                                 state='normal', width=18, font=FONT)
     _SOURCE_COMBO.place(x=M + 290, y=176, width=150, height=28, anchor='w')
 
     # V1.61: 投屏来源下拉展开列表优化。
@@ -4477,6 +4961,83 @@ def UI_Page():
     _SOURCE_COMBO.configure(postcommand=_source_popdown_post)
     _set_source_popdown_height()
 
+    # V1.73: 投屏来源输入文本模糊过滤链。
+    #   输入文字 → filter_capture_sources() 收窄候选 values；
+    #   点击候选项 / 回车 → 切换投屏源后恢复完整列表与完整标签；
+    #   失焦且未选中 → 恢复当前投屏源完整标签，避免过滤词残留在框内误导。
+    _shown_sources = list(_sources)
+    _filt_guard = [False]          # V1.76: 重置/程序设值时禁止 trace 递归触发过滤
+
+    def _reset_source_filter(label=None):
+        nonlocal _shown_sources
+        _filt_guard[0] = True
+        try:
+            _shown_sources = list(_sources)
+            _SOURCE_COMBO['values'] = [lab for _, lab in _shown_sources]
+            if label is not None:
+                _var.set(label)
+        finally:
+            _filt_guard[0] = False
+
+    def _apply_source_filter():
+        nonlocal _shown_sources
+        _query = _var.get()
+        _shown_sources = filter_capture_sources(_sources, _query)
+        _SOURCE_COMBO['values'] = [lab for _, lab in _shown_sources]
+        # V1.76: 诊断日志（仅查询非空时打印，限频靠用户输入节奏）——真机可确认
+        # 中文输入是否真正触发了过滤，根治 V1.73 "输入没反应"的排查盲区。
+        if (_query or '').strip():
+            print('[投屏过滤] 查询=%r 命中=%d/%d' %
+                  (_query, len(_shown_sources), len(_sources)))
+        return len(_shown_sources)
+
+    def _on_source_var_write(*_args):
+        """V1.76: 监听 StringVar 变化触发过滤——中文输入法上屏必然修改变量，
+        不受 keycode==229 影响（V1.73 只绑 <KeyRelease> 且跳过 229，导致中文
+        标题的投屏源永远无法过滤）。程序设值由 _filt_guard 屏蔽，避免递归。"""
+        if _filt_guard[0]:
+            return
+        root.after(10, _apply_source_filter)
+
+    def _on_source_key(event=None):
+        # V1.76: 不再跳过 keycode 229——中文输入法按键全是 229，旧版一刀切
+        # 跳过等于禁用中文过滤。真正的"组合中"判断交给 StringVar trace：
+        # 拼音未上屏时变量不变(不触发)，上屏后变量变化(触发)，天然正确。
+        # 这里仅作 30ms 延迟兜底，与 trace 双保险。
+        root.after(30, _apply_source_filter)
+
+    def _on_source_return(event=None):
+        _apply_source_filter()
+        if _shown_sources:
+            _SOURCE_COMBO.current(0)
+            _on_source_select()
+        else:
+            print('投屏来源过滤：无匹配项')
+        return 'break'
+
+    def _do_source_focusout():
+        cur = get_capture_source()
+        full = next((lab for s, lab in _sources
+                     if s and s['kind'] == cur['kind'] and
+                     ((s['kind'] == 'window' and s['hwnd'] == cur['hwnd']) or
+                      (s['kind'] == 'monitor' and s['index'] == cur['index']))), None)
+        if full and _var.get() != full:
+            _reset_source_filter(full)
+        else:
+            _reset_source_filter()
+
+    def _on_source_focusout(event=None):
+        # 延迟：点击候选项时 FocusOut 可能先于 <<ComboboxSelected>> 触发，
+        # 过早恢复 values 会打乱 current() 索引导致选不中。
+        root.after(150, _do_source_focusout)
+
+    _SOURCE_COMBO.bind('<KeyRelease>', _on_source_key)
+    _SOURCE_COMBO.bind('<Return>', _on_source_return)
+    _SOURCE_COMBO.bind('<FocusOut>', _on_source_focusout)
+    # V1.76: StringVar 变化监听——中文输入法过滤的主触发源。
+    # 必须在 _var 创建且过滤链函数定义之后注册。
+    _var.trace_add('write', _on_source_var_write)
+
     # 抗遮挡开关：默认关闭；开启后 WGC(系统级,不受遮挡) → PrintWindow → 置前抓屏
     _ANTI_VAR = tk.IntVar(value=0)
 
@@ -4510,18 +5071,22 @@ def UI_Page():
 
     def _on_source_select(event=None):
         sel = _SOURCE_COMBO.current()
-        if 0 <= sel < len(_sources):
-            s = _sources[sel][0]
+        # V1.73: 过滤后 values 是子集，必须用 _shown_sources 映射而非 _sources
+        if 0 <= sel < len(_shown_sources):
+            s, label = _shown_sources[sel]
             if s is None:                 # 分组分隔行：忽略
                 return
             set_capture_source(s['kind'], s['index'], s['hwnd'], s['title'])
-            print(f'投屏源切换为 {_labels[sel]}')
+            print(f'投屏源切换为 {label}')
+            # V1.73: 选中后恢复完整列表与完整标签，便于下一次输入过滤
+            _reset_source_filter(label)
             # V1.62: 主动预热 WGC——会话启动到首帧需 1~3s，若等采集线程首次
             # grab_window 才启动，切换后头几秒走 PrintWindow/矩形抓屏(被遮就黑)。
             if s['kind'] == 'window':
                 try:
                     if display_capture is not None:
                         display_capture.__dict__.pop('_last_lyrics_frame', None)
+                        display_capture.__dict__.pop('_last_lyrics_hwnd', None)
                         # V1.64: 切换窗口必须重置帧源黏性，否则沿用上一窗口的
                         # WGC/PW 源类型会在新窗口空窗期误锁源或误复用旧帧。
                         display_capture.__dict__.pop('_frame_kind', None)
@@ -4559,6 +5124,7 @@ def UI_Page():
                 wgc_stop()
                 if display_capture is not None:
                     display_capture.__dict__.pop('_last_lyrics_frame', None)
+                    display_capture.__dict__.pop('_last_lyrics_hwnd', None)
                     display_capture.__dict__.pop('_frame_kind', None)
                     display_capture.__dict__.pop('_frame_kind_hwnd', 0)
                     display_capture.__dict__.pop('_frame_kind_ts', None)
@@ -4603,7 +5169,8 @@ def UI_Page():
                     '全部屏幕')]
         _sources = new_sources
         _labels = [lab for _, lab in _sources]
-        _SOURCE_COMBO['values'] = _labels
+        # V1.73: 刷新后过滤词失效，恢复完整候选列表（再按原选择定位）
+        _reset_source_filter()
         # 保留原选择：kind + hwnd/index 精确匹配
         keep = next((i for i, (s, _) in enumerate(_sources)
                      if s and s['kind'] == old['kind'] and
@@ -4948,6 +5515,9 @@ def UI_Page():
 # ---- Get_MSN_Device ----  (按反汇编逐条校正)
 def Get_MSN_Device():
     global ADC_det, Device_State, LCD_Change_now, My_MSN_Data, My_MSN_Device, Screen_Error, State_change, Thread1, hex_code, ser
+    # V1.74: 重枚举前释放旧句柄——否则旧 ser 仍占用同一 COM 口，
+    # serial.Serial() 必然失败，Device_State 永远回不到 1（真机日志铁证）。
+    _close_stale_serial_for_rescan()
     port_list = list(serial.tools.list_ports.comports())
     Thread1 = threading.Thread(target=capture_loop_60fps, daemon=True)
     if len(port_list) == 0:
@@ -4974,7 +5544,9 @@ def Get_MSN_Device():
         try:
             ser = serial.Serial(port_list[i].name, 19200, timeout=2)
         except Exception as _e:
-            print(port_list[i].name + '无法打开,请检查是否被其他程序占用')
+            # V1.74: 保留原文案（回归断言依赖），追加异常类型/错误码定位占用源
+            print(port_list[i].name + '无法打开,请检查是否被其他程序占用'
+                  + ' [%s: %s]' % (type(_e).__name__, _e))
             time.sleep(0.1)
             continue
         # 记住端口名，串口瞬时失效时 _ser_try_reconnect() 用它原地重连
@@ -5047,6 +5619,10 @@ def Get_MSN_Device():
     else:
         print('[诊断] 未命中设备 Device_State=0')
         Device_State = 0
+        # V1.74: 端口存在但全部探测失败时也必须 sleep(1)。旧版只有
+        # "端口数=0"分支有 sleep(1)，COM5 打不开时主循环以 0.1s 周期
+        # 疯狂枚举——日志刷屏、反复重置 USB CDC，设备永远没有稳定握手窗口。
+        time.sleep(1)
 
 # ---- MSN_Device_1_State_machine ----
 def MSN_Device_1_State_machine():

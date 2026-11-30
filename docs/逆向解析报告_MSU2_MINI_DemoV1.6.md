@@ -3489,3 +3489,877 @@ V1.63 把未超界 PW 节流从 0.5s 收紧到 0.12s，本意加速补帧。但 
 
 - 沙箱无真实 WGC / EnumWindows，F48 为行为级 mock 证据，不能替代真机遮挡/频闪复验。
 - 帧源黏性 6s 是权衡值，需真机观察 WGC 掉线频率后可能微调。
+
+---
+
+## 第八十一章 V1.65/66 抗遮挡根治终章：PW 主路径 + 帧源锁定
+
+### 81.1 四轮反馈的收敛
+
+用户对抗遮挡连续反馈四轮（V1.62→V1.66），每轮都推翻我上一轮的假设：
+
+| 轮次 | 用户反馈 | 我的修复 | 结果 |
+|---|---|---|---|
+| V1.62 | 抗遮挡/歌词黑屏有时失效 | WGC 指数退避 + 首帧宽限 + 预热 | 未命中 |
+| V1.63 | 又出现被遮挡无法显示 | 禁矩形抓屏兜底（它抓到遮挡物） | 部分命中 |
+| V1.64 | 还是找不到窗体 + 频闪 | WGC 帧源黏性 6s + 枚举放宽 | 引入新问题 |
+| V1.65 | 遮罩后无法显示 + 隐藏窗过多 | 推翻 WGC 优先，改 PW 主路径 | 方向对 |
+| V1.66 | 隐藏/工具窗显示不了；移到桌面外正常、切后台部分黑 | PW 帧源锁定 + 默认不枚举浮窗 | 本次 |
+
+### 81.2 决定性证据：用户亲测的路径差异
+
+用户这句"窗口移动到桌面外显示正常，但是切换到后台屏幕部分会黑掉"是四轮里最有价值的信息：
+
+- **移到桌面外**（`outside=True`）→ 走 PrintWindow 优先路径 → **显示正常**
+- **切到后台**（屏幕内被遮挡，`outside=False`）→ V1.64 走 WGC 优先 → **部分黑**
+
+由此可直接推断：**PrintWindow 对该目标窗口有效且不受遮挡影响；WGC 抓不到被遮挡区域，返回部分黑帧**。这推翻了 V1.63/64"WGC 抗遮挡最佳"的核心假设——WGC 抓 DWM 合成表面，被遮挡时那部分 DWM 不再合成目标窗口。
+
+### 81.3 V1.65：回到 PW 主路径
+
+推翻 V1.63/64 的"WGC 优先 + `allow_stale=True` + 黏性锁"。新链路（超界/未超界统一）：
+
+1. PrintWindow 主路径（节流 0.12s 超界 / 0.15s 未超界）——唯一不受遮挡影响、真机证实有效；
+2. PW 无帧/全黑 → WGC 新鲜帧兜底，强制 `allow_stale=False` + `max_age=3.0`（旧帧不冒充实时）；
+3. 都无帧 → 复用按 hwnd 缓存的上一帧，绝不抓矩形。
+
+### 81.4 V1.66：PW 帧源锁定（根治节流间隙污染）
+
+V1.65 仍有一个残留漏洞：PW 节流（0.15s）间隙内若掉进 WGC 兜底，PW 帧与 WGC 帧两种不同内容混用 → 既"部分黑"又重新频闪。
+
+修复——**帧源锁定**：
+
+```python
+kind = getattr(self, '_frame_kind', '')
+pw_locked = (kind == 'pw' and
+             (now - getattr(self, '_frame_kind_ts', 0.0)) < globals().get('_PW_HOLD_SEC', 2.0))
+# PW 主路径 ...
+if _pw_fresh is not None:
+    self._frame_kind = 'pw'; self._frame_kind_ts = now
+    return _cache(_pw_fresh, '抗遮挡-PrintWindow主路径')
+# 锁定态节流间隙：复用 PW 上一帧，绝不切 WGC
+if pw_locked:
+    held = _reuse_last('抗遮挡-PW锁定-节流间隙复用')
+    if held is not None: return held
+# 未锁定(连续失败≥2s)才降级 WGC 新鲜帧
+```
+
+PW 一旦成功，`_PW_HOLD_SEC=2s` 内是唯一帧源；节流间隙只复用 PW 自身上一帧，WGC 完全不介入。这同时根治"部分黑"和"频闪"——单一帧源不会跳变。
+
+### 81.5 隐藏窗默认不枚举
+
+用户反馈"隐藏窗、工具窗都无法正常显示，可以隐藏掉"。这类分层/工具窗 WGC/PW 都拿不到有效帧（选了也黑屏），且大量匿名浮窗污染下拉。V1.66 将 `enumerate_capture_sources()` 默认 `include_hidden=False`，UI 只列可见有标题普通窗体；枚举能力保留给回归测试（F25 显式 `include_hidden=True`）。
+
+### 81.6 验证与局限
+
+- F48 重写为 4 场景（PW 主路径 / PW 锁定节流复用不切 WGC / 锁定超时降级 WGC / 无帧复用），F47 复用断言兼容新路径标记。
+- 回归 **48 PASS / 0 FAIL**（平铺 + 仓库分层）；V1.66 exe CArchive 983 条目，sha256 `84d46567…0cf5e`。
+- **局限**：沙箱无真机 WGC/遮挡，F48 为行为级 mock；`_PW_HOLD_SEC=2s` 是权衡值（PW 短暂失败定格 2s，真持续失败才切 WGC）。真机需复验：切后台是否还黑、是否还频闪、下拉是否只剩普通窗体。
+- **发布状态**：V1.66 按用户要求仅本地编译交付，**未推送 GitHub / 未更新 Release**，待真机测试通过并发上传命令。
+
+---
+
+## 第八十二章 V1.67 恢复透明窗枚举 + 歌词切后台保画面
+
+### 82.1 用户反馈与定位
+
+用户反馈："切换到后台就会丢失画面；显示不出透明的窗体程序"。
+
+这次先区分**确定性回归**与**需真机证据的不确定项**，不再声称单一根因。
+
+### 82.2 问题2：显示不出透明窗体 —— V1.66 自造回归（确定）
+
+V1.66 为响应"隐藏窗过多"，把 `enumerate_capture_sources()` 的默认 `include_hidden` 从 `True` 改为 `False`，UI 两处调用（初始化 + 刷新）都用默认值。后果：**eslyric 分层歌词窗、所有工具窗/透明窗全部从下拉列表消失**——而投屏透明歌词窗是用户最早、最核心的需求（见第六十二章）。这是典型的"修一个问题引入另一个"。
+
+修复：默认恢复 `True`，但保留 V1.65 的收紧逻辑（浮窗必须是分层窗/工具窗且有标题或可识别进程名，匿名浮窗跳过，上限 100），因此不会重现 V1.64 的"浮窗暴增"。
+
+### 82.3 问题1：切后台丢失画面 —— 歌词路径强制黑帧
+
+歌词专用路径开头（V1.49 起）：
+```python
+if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+    return self._black_frame()   # 直接投全黑帧
+```
+歌词窗切后台/最小化时 `IsIconic=True` 或 `IsWindowVisible=False`，命中此分支主动投黑帧 = 画面丢失。
+
+修复：
+```python
+if not u.IsWindowVisible(hwnd) or u.IsIconic(hwnd):
+    _last = self.__dict__.get('_last_lyrics_frame')
+    if _last is not None and self.__dict__.get('_last_lyrics_hwnd', 0) == int(hwnd):
+        return _last   # 复用该窗上一帧（内容滞后但保持可见）
+    return self._black_frame()   # 完全没有帧才黑底
+```
+配套：三处成功取帧点写入 `_last_lyrics_hwnd`，切源时清理，防止串窗。
+
+**为何判断普通窗体路径不是元凶**：普通窗体抗遮挡路径无帧时是 `return None`，采集循环 `frm is None → continue`，LCD 保留上一帧（定格，不主动黑屏）；只有歌词路径会主动 `_black_frame()`。故"丢失画面"最可能来自歌词路径。
+
+### 82.4 验证与局限
+
+- 新增 F49（行为级 mock）：歌词窗切后台复用上一帧(77)不黑、不同 hwnd 防串窗；静态断言覆盖枚举默认值 + hwnd 缓存。
+- 回归 **49 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- **局限**：沙箱无真机 WGC / IsIconic 行为，F49 为 mock 证据；若真机切后台仍异常，需日志区 `[抓屏诊断]` 的 `路径=` 字段确认实际命中的分支，再针对性调整。
+- **发布状态**：按用户"测试通过发上传命令后再上传"的要求，V1.67 仅本地编译交付，未推送 GitHub / 未更新 Release。
+
+---
+
+## 第八十三章 V1.68 真机日志根治：PW 陈旧帧饿死 WGC
+
+### 83.1 五轮反馈的收敛——第一次拿到真机日志
+
+用户对投屏内容不显示反馈五轮（V1.62→V1.68），前四轮我每轮都"找到根因"却都没命中，因为我一直在沙箱里推测真机 WGC 行为。这一轮用户附上了真机抓屏日志，才第一次有了铁证。
+
+### 83.2 日志里的决定性矛盾
+
+```
+WGC 抗遮挡已启动: hwnd=133452                    ← WGC 会话启动成功
+[抓屏诊断] hwnd=133452 路径=抗遮挡-PrintWindow主路径
+[抓屏诊断] hwnd=133452 路径=抗遮挡-PW锁定-节流间隙复用
+```
+
+从头到尾**没有一条 `抗遮挡-WGC新鲜帧兜底`**——WGC 明明启动成功，帧却一次都没被取用。
+
+目标窗口是「十万个冷笑话《哪吒》真人AI重制版：全集不完整版」= 视频播放窗（硬件加速 DXVA 渲染）。
+
+### 83.3 根因：第二次"单一帧源饿死另一个"
+
+V1.65/66 的抓屏链路：
+```python
+# 1) PW 主路径：每 0.15s 抓一次，只要 not _is_blank 就锁定
+if _p is not None and not _is_blank(_p):
+    self._frame_kind = 'pw'; self._frame_kind_ts = now
+    return _cache(_p, '抗遮挡-PrintWindow主路径')
+# 1b) PW 锁定 2s 内：节流间隙复用 PW 上一帧，绝不切 WGC
+if pw_locked:
+    return _reuse_last('抗遮挡-PW锁定-节流间隙复用')
+# 2) 仅 PW 未锁定（连续失败≥2s）才走 WGC 兜底
+```
+
+问题链：
+1. PrintWindow 对硬件加速视频窗返回的不是全黑，而是**非全黑但陈旧/错误**的帧（可能是旧画面残影或装饰层）。
+2. `_is_blank` 用 `max<=8` 判黑——陈旧帧 `max` 很高，判定为"有效"。
+3. PW 一直"成功" → `pw_locked` 恒为真 → 节流间隙永远走 1b 复用 PW 帧。
+4. WGC 兜底分支（分支2）要求 PW 连续失败≥2s，永远进不去 → **WGC 被彻底饿死**。
+
+这与 V1.63/64 是镜像错误：那次是 WGC 旧帧（`allow_stale=True`）+ 黏性锁 6s 饿死 PW；这次是 PW 陈旧帧 + 锁定 2s 饿死 WGC。**教训：任何"单一帧源锁定"都会饿死另一个，因为 `_is_blank` 无法识别"陈旧但非黑"的帧。**
+
+### 83.4 修复：WGC 主路径 + PW 兜底（不锁定）
+
+```python
+# 1) WGC 新鲜帧主路径——视频/硬件加速窗口的正解（逆向档案第六十章）
+if wgc_ensure(hwnd) == 'ready':
+    frm = wgc_get_frame(max_age=2.5, allow_stale=False)  # 只取真正在推的新帧
+    if frm is not None and not _is_blank(frm):
+        return _cache(frm, '抗遮挡-WGC主路径')
+# 2) PW 兜底——仅 WGC 无新鲜帧时用；不锁定，每帧先试 WGC
+if now - _pw_retry_ts >= _pw_gap:
+    _p = self._grab_printwindow(hwnd)
+    if _p is not None and not _is_blank(_p):
+        return _cache(_p, '抗遮挡-PrintWindow兜底')
+# 3) 都无帧 → 复用上一帧，绝不矩形抓屏
+```
+
+关键设计：
+- **`allow_stale=False` + `max_age=2.5`**：只取真正在推的新帧，明确禁用 V1.63/64 的旧帧复用（那是那次卡死的根因）。视频播放时 WGC 持续推帧 → 实时内容；视频静止/WGC 停帧 → 2.5s 后过期 → 让位 PW。
+- **无锁定**：WGC 一恢复推帧立刻切回，不会永久卡在 PW。每帧先试 WGC 从根本上杜绝饿死。
+- **帧龄诊断**：`_diag_capture` 新增 `WGC帧龄=X.Xs`/`WGC无帧`，下次日志可直接判断 WGC 推没推帧，不再靠猜。
+
+### 83.5 验证与局限
+
+- F33/F48 重写为 V1.68 语义（WGC 有帧走 WGC、WGC 无帧走 PW、WGC 恢复立刻切回、都无帧复用上一帧）。
+- 回归 **49 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- V1.68 exe CArchive 983 条目，仅本地编译交付，未推送 GitHub / 未更新 Release。
+- **局限与下一步判断**：沙箱无真机 WGC。若真机日志显示持续 `WGC无帧`，说明 WGC 会话"启动成功"但回调未推帧（需查 windows-capture 与该视频窗的兼容性，可能要换 `window_hwnd` 传参方式或改用显示器捕获）；若 `WGC帧龄` 很小却仍不显示，则是取帧内容问题（可能需对视频窗做亮度/内容校验）。新诊断字段为下一次定位提供了明确依据。
+
+---
+
+## 第八十四章 V1.69 精准捞回 eslyric 横条歌词窗：枚举无标题窗根治
+
+### 84.1 需求与症状确认
+
+用户反馈："eslyric 窗口还是显示不出来"。与 V1.68（视频窗抗遮挡）不同，本次经询问确认症状是**投屏来源下拉列表里根本没有 eslyric 这一项**（不是选中后黑屏）——属枚举层遗留问题，与 V1.68 的抓屏改动无关。
+
+### 84.2 根因链：V1.65 的"无标题一刀切"
+
+回溯枚举逻辑的历史演变：
+
+| 版本 | 隐藏窗策略 | 副作用 |
+|---|---|---|
+| V1.64 | 放宽"不可见/无标题"也算隐藏窗候选 | 真机后台几百个匿名窗涌入下拉（隐藏窗过多） |
+| V1.65 | 收紧：普通窗必须**可见 + 有标题**；浮窗只认 `WS_EX_LAYERED`/`WS_EX_TOOLWINDOW` | 根治暴增，但误伤"无标题 + 无分层/工具样式"的歌词窗 |
+| V1.67 | 恢复 `include_hidden=True` | 只救回分层歌词窗，救不到"无样式"歌词窗 |
+
+eslyric 桌面歌词条的典型特征：**没有标题**，且部分版本**不带** `WS_EX_LAYERED`/`WS_EX_TOOLWINDOW`（就是普通窗）。于是落入 `enumerate_windows` 的普通窗分支，被 `if not visible or not title: _skip('普通窗不可见或无标题')` 一刀切掉——这就是"下拉里找不到 eslyric"的直接原因。
+
+### 84.3 核心规则：用几何特征精准捞回，不靠放宽标题
+
+不能简单恢复 V1.64 的"无标题也纳入"（会重现隐藏窗暴增）。改用**歌词条的几何特征**做精准判定——桌面歌词条形状极鲜明：宽度远大于高度、高度很小：
+
+```python
+# 普通窗分支（非分层/非工具）
+is_lyrics_bar = (w >= 100 and 20 <= h <= 120 and w >= h * 3)
+if is_lyrics_bar:
+    pn = _win_process_name(hwnd)
+    parts = [p for p in (pn, cls) if p]
+    base = title or '·'.join(parts) or '歌词窗'
+    label = f'【歌词窗】{base} #{int(hwnd) & 0xFFFF}'
+    found.append((int(hwnd), label))
+    return True
+```
+
+- 三重门槛 `w>=100 / 20<=h<=120 / w>=h*3`：系统后台匿名窗（小方块）、全屏窗（宽高比≈1.7）都不满足，从源头保证不暴增。
+- `【歌词窗】` 前缀 → `enumerate_capture_sources` 自动归入"透明/工具窗体"分组并设 `lyrics=True` → 选中后自动开启歌词黑底，走歌词抓屏路径（WGC BGRA alpha 合成），链路自洽。
+
+### 84.4 证据：诊断样本兜底
+
+新增"无标题窗诊断"——枚举跳过时记录前 20 个无标题窗的 `类名|进程|尺寸|可见`：
+
+```python
+if len(_no_title_diag) < 20:
+    _no_title_diag.append(
+        f'{cls[:18]}|{_pn[:18]}|{w}x{h}|vis={int(visible)}')
+...
+if _no_title_diag:
+    print(f'无标题窗诊断(找歌词窗用,类|进程|尺寸|可见): {_no_title_diag}')
+```
+
+若真机下拉仍缺某个歌词窗，用户日志会直接给出它的真实类名/进程/尺寸，下一版可据此精确调整几何门槛，**不再靠猜**。
+
+### 84.5 验证与局限
+
+- 新增 F50：mock 4 类窗口——横条无标题歌词窗（800×50）纳入且带【歌词窗】、普通无标题窗（200×150）/极小窗（30×20）仍过滤、分层歌词窗仍走【透明窗】。
+- 回归 **50 PASS / 0 FAIL**（平铺 + 仓库分层两种布局）。
+- V1.69 exe 仅本地编译交付，未推送 GitHub / 未更新 Release（遵守用户发布纪律）。
+- **局限**：沙箱无真机 EnumWindows，F50 为行为级 mock；真机验证依赖用户测试——若 eslyric 歌词条实际高度 >120 或宽高比 <3（例如竖排歌词/极端皮肤），几何门槛可能不命中，届时可看"无标题窗诊断"日志中的真实尺寸再调整。
+
+---
+
+## 第八十五章 V1.70 真机二次修正：哪吒正常窗误入歌词窗根治 + 歌词应用白名单
+
+### 85.1 需求与证据
+
+V1.69 上线后用户真机反馈：哪吒（正常视频窗）仍"无法显示"，并明确指出"这个是歌词应用，控制过滤此类应用"+"哪吒那个是正常窗体，不应该显示在歌词窗口中"。
+
+真机日志铁证：
+```
+投屏源切换为 【歌词窗】魔丸哪吒... #2380          ← 哪吒被误标歌词窗
+[抓屏诊断] hwnd=133452 路径=lyrics-隐藏黑帧  矩形=(-32000,-32000,276,45) 超界=True WGC无帧
+```
+
+### 85.2 根因：最小化哨兵坐标命中横条规则
+
+哪吒是 1795×1050 的正常视频窗（有标题）。真机某帧它被最小化，矩形退化为
+`(-32000,-32000, 276, 45)`：`-32000` 是 Windows 最小化窗口的标准哨兵坐标；
+而 `w=276, h=45` 恰好满足 V1.69 的横条歌词规则 `w>=100 and 20<=h<=120 and w>=h*3`
+（276 ≥ 45×3=135）→ 被误标【歌词窗】→ 选中后自动开启歌词黑底 →
+`compose_lyrics_black` 做 alpha 合成 + `sanitize_lyrics_frame` 白屏净化 →
+**视频画面被当歌词处理而丢失**。这就是用户看到"还是无法显示"的直接原因。
+
+对照真歌词窗（采集其实正常）：
+```
+【透明窗】foobar2000.exe·uie_eslyric_desktop_wnd_class #3004
+[抓屏诊断] hwnd=68540 路径=lyrics-WGC-BGRA  矩形=(1543,8,983,64)  WGC帧龄=0.0s
+```
+eslyric 是**分层窗、无标题、类名含 uie_eslyric_***，走【透明窗】分组，WGC 持续推帧。
+
+### 85.3 核心规则：分类闭环
+
+```python
+# ① 歌词应用白名单（无条件优先）：类名含 eslyric
+if 'eslyric' in cls.lower():
+    found.append((hwnd, f'【歌词窗】{类名/进程名} #{hwnd&0xFFFF}'))
+    return True
+# ② 横条歌词条：排除最小化 + 排除有标题 + 标签用类名不用 title
+_minimized = (r.left <= -30000 or r.top <= -30000)
+is_lyrics_bar = (not _minimized and not title
+                 and w >= 100 and 20 <= h <= 120 and w >= h * 3)
+if is_lyrics_bar:
+    found.append((hwnd, f'【歌词窗】{类名/进程名} #{hwnd&0xFFFF}'))
+    return True
+# ③ 其余有标题窗 → 普通【应用窗体】→ V1.68 抗遮挡 WGC 主路径
+```
+
+三条规则形成闭环：歌词应用（eslyric）→ 歌词窗；无标题横条 → 歌词窗；
+有标题正常窗（哪吒，含最小化）→ 应用窗体。从源头杜绝"正常视频窗被歌词黑底吃掉"。
+
+### 85.4 验证与局限
+
+- F50 扩展为 6 类窗口场景；F25 旧断言同步（eslyric 现归【歌词窗】）。
+- 回归 **50 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- V1.70 exe 仅本地编译交付，未推送 GitHub / 未更新 Release。
+- **局限**：沙箱无真机 EnumWindows，F50/F25 为行为级 mock；白名单目前只认类名含 `eslyric`
+  的歌词应用。若用户还有其他歌词插件（如 lyricbar、MiniLyrics 等），类名不匹配，
+  可看"无标题窗诊断"日志补充白名单。
+
+---
+
+## 第八十六章 V1.71 真机三修：切后台 WGC 停帧锁定末帧，根治"显示上一个窗口 + 抖动"
+
+### 86.1 需求与症状
+
+V1.70 上线后用户真机反馈：视频窗（哪吒）切后台后 LCD **"显示上一个窗口，而且还抖动"**，前台播放正常。经询问确认为"哪吒视频窗切后台"（非 MSU2 自身最小化），症状为"显示上一窗口 + 抖动"。
+
+### 86.2 根因链：WGC 空窗期 PW 趁虚污染缓存
+
+真机抓屏诊断日志（决定性证据）：
+```
+WGC帧龄=0.0s   → 抗遮挡-WGC主路径          正确视频画面
+WGC帧龄=2.5s   → 抗遮挡-复用上一帧          WGC 间歇停帧，静止但正确
+WGC帧龄=5.6/8.6/11.7s → 抗遮挡-复用上一帧
+WGC帧龄=14.2s  → 抗遮挡-PrintWindow兜底     ★罪魁
+WGC帧龄=0.0s   → 抗遮挡-WGC主路径          WGC 恢复，又切回正确帧
+```
+
+视频窗是硬件加速（DXVA）窗口。切后台后 WGC **间歇停帧**（帧龄 0.0↔14s 横跳），V1.68 的"PW 兜底"在空窗期执行 `PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)`，对这类窗口返回的是**陈旧/错误合成表面**——它**非全黑**（`_is_blank` 只判 `max<=8`，识别不出），于是被当成有效帧 `_cache` 成 `_last_window_frame`，投到 LCD 就是"上一个窗口/桌面残影"。下一帧 WGC 恢复又切回正确帧 → 帧源在 WGC/PW 间横跳 = 用户所见"抖动"。
+
+这与 V1.68 修的"PW 饿死 WGC"是同一枚硬币的反面：V1.68 是 PW 主路径霸占饿死 WGC；本次是 WGC 空窗期 PW 趁虚污染缓存链。
+
+### 86.3 核心规则：WGC 可信锁定 + 停帧复用 WGC 末帧
+
+```python
+# ① WGC 出过帧 → 本窗口锁定 WGC 为唯一可信帧源
+if wgc_ensure(hwnd) == 'ready':
+    frm = wgc_get_frame(max_age=2.5, allow_stale=False)
+    if frm is not None and not _is_blank(frm):
+        self._wgc_trusted = True
+        self._pw_has_frame = False
+        return _cache(frm, '抗遮挡-WGC主路径...')
+
+    # ② WGC 会话健康但暂无新鲜帧 → 只复用 WGC 自己的末帧，绝不碰 PW
+    if getattr(self, '_wgc_trusted', False):
+        stale = wgc_get_frame(max_age=1e9, allow_stale=True)
+        if stale is not None and not _is_blank(stale):
+            return _cache(stale, '抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)')
+
+# ③ PW 仅兜底 WGC 从未成功过的窗口（如 Failed to convert item to GraphicsCaptureItem）
+if not getattr(self, '_wgc_trusted', False):
+    ... PrintWindow ...
+
+# ④ 换窗口时清空 _wgc_trusted/_pw_has_frame，防串窗（V1.63/64 教训）
+```
+
+与 V1.64 黏性锁的本质区别：V1.64 用 `allow_stale=True` 当**主路径**饿死了 PW；V1.71 的 WGC 新鲜帧优先级**完全不变**（`allow_stale=False, max_age=2.5`），只在 WGC **自己的空档**复用 WGC 末帧（同源同尺寸，不闪不跳），从不让 PW 进缓存链。
+
+### 86.4 验证与局限
+
+- 新增 F51（行为级 3 场景）：WGC 出帧置 trusted → 停帧复用 WGC 末帧(=10) 即便 PW 有错误帧(=90) 也不退化 → 换窗口 trusted 重置、PW 兜底可达。
+- 修正 F48：显式保持 `_wgc_trusted=False` 让其继续验证 V1.68 基础语义。
+- 回归 **51 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- V1.71 exe 仅本地编译交付，CArchive 983 条目、tcl/tk/wgc/base 齐全，未推送 GitHub / 未更新 Release。
+- **局限**：沙箱无真机 WGC，F51 为行为级 mock；真机验证依赖用户复测——切后台期间日志应持续出现 `抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)`，且**不再出现** `抗遮挡-PrintWindow兜底`。若某窗口 WGC 从未成功（如 foobar 的 `Failed to convert item`），仍走 PW，属预期降级。
+
+---
+
+## 第八十七章 V1.72 真机四修：按超界分流，根治"移到桌面外冻结在移出前画面"
+
+### 87.1 需求与症状
+
+V1.71 上线后用户真机反馈：
+
+> "还是卡住了 这次显示 停在了 移动到桌面外前的情况"
+
+即窗口移到桌面外后，LCD 画面冻结在**移出桌面之前**的那一帧，不再更新。
+
+### 87.2 根因链：V1.71 trusted 门禁跨场景锁死 PW
+
+真机抓屏诊断日志（决定性证据）：
+```
+[抓屏诊断] 路径=抗遮挡-WGC主路径       矩形=(337,252,1921,1173) 超界=False WGC帧龄=0.0s
+[抓屏诊断] 路径=抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71) 超界=False WGC帧龄=2.5s
+[抓屏诊断] 路径=抗遮挡-WGC主路径(超界) 矩形=(347,571,1921,1173) 超界=True  WGC帧龄=0.0s
+[抓屏诊断] 路径=抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71) 超界=True WGC帧龄=8.6s  ← ★冻结
+```
+
+根因是**同一套帧源规则被跨场景滥用**：
+
+- V1.61 真机早已证实：窗口移到屏幕外时，WGC 抓的是 DWM 合成表面的黑边/陈旧帧；`PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)` 让应用重绘整窗到内存 DC，与屏幕位置无关 → **超界应 PW 优先**。
+- V1.68 重构抗遮挡路径时丢了"超界反转优先级"，改成 WGC 主路径 + PW 兜底，对超界/未超界一视同仁。
+- V1.71 为修"未超界切后台 PW 抓到非全黑陈旧帧"，把 `_wgc_trusted` 门禁**全局锁死 PW** → 超界时 PW 彻底无路可走，只能反复复用 WGC 陈旧末帧（帧龄 2.5→8.6s 只增不减）→ 冻结在移出前画面。
+
+这已是同一区域的**第四次回归**：V1.63/64（WGC 旧帧饿死 PW）→ V1.65/66（PW 锁定饿死 WGC）→ V1.68（恢复 WGC 主路径）→ V1.71（trusted 锁死 PW）→ V1.72（按场景分流）。教训：**超界、切后台、歌词窗三类场景帧源优先级不同，不能共用一套规则。**
+
+### 87.3 核心规则：按 outside 分流
+
+```python
+rect = self._window_rect(hwnd)
+outside = self.rect_outside_screen(rect) if rect else False
+
+# ① WGC 新鲜帧主路径仅限【未超界】——关键前置条件，否则它会抢在超界分支前 return
+if not outside and wgc_ensure(hwnd) == 'ready':
+    frm = wgc_get_frame(max_age=2.5, allow_stale=False)
+    if frm is not None and not _is_blank(frm):
+        self._wgc_trusted = True
+        return _cache(frm, '抗遮挡-WGC主路径')
+    if getattr(self, '_wgc_trusted', False):
+        stale = wgc_get_frame(max_age=1e9, allow_stale=True)
+        if stale is not None and not _is_blank(stale):
+            return _cache(stale, '抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)')
+
+# ② 超界分支：PW 优先，完全不受 trusted 门禁约束
+if outside:
+    if now - self.__dict__.get('_pw_retry_ts', 0.0) >= 0.12:
+        self._pw_retry_ts = now
+        _p = self._grab_printwindow(hwnd)
+        if _p is not None and not _is_blank(_p):
+            return _cache(_p, '抗遮挡-超界PW重绘主路径(V1.72)')
+    if wgc_ensure(hwnd) == 'ready':
+        frm = wgc_get_frame(max_age=2.5, allow_stale=False)
+        if frm is not None and not _is_blank(frm):
+            return _cache(frm, '抗遮挡-WGC回退(超界)')
+    held = _reuse_last('抗遮挡-超界全路径失败复用上一帧')
+    return held if held is not None else None
+
+# ③ 未超界：保持 V1.71 trusted 门禁，PW 仅兜底未信任窗
+if not getattr(self, '_wgc_trusted', False):
+    ...
+    return _cache(_p, '抗遮挡-PrintWindow兜底')
+```
+
+反事实：若省略 ① 的 `not outside`，超界时 WGC 仍可能先返回非全黑陈旧帧，② 永不可达——这正是初版 V1.72 的结构性缺陷，测试 F52 专门锁死这一点。
+
+### 87.4 验证与局限
+
+- 改写 F33（4 场景）：超界 PW 有效 → `抗遮挡-超界PW重绘主路径(V1.72)` 且 WGC 零调用；未超界 WGC 有效 → WGC 主路径；超界 PW 全黑 → `抗遮挡-WGC回退(超界)`；全失败 → 复用上一帧。
+- 新增 F52（行为级 3 场景）：先未超界出帧置 `trusted=True`，再移到桌面外且 PW 有效 → **必须走 PW 主路径(=90)**，不能复用 WGC 陈旧末帧(=11)；未超界停帧仍复用 WGC 末帧、不走 PW。
+- 回归 **52 PASS / 0 FAIL**（平铺 + 仓库分层两种布局）。
+- V1.72 exe 已本地编译：CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `ac1f7a6dd82425cec89180cd19f73220c0a0125674f5dfd840c0011022f1ca6f`，**未推送 GitHub / 未更新 Release**。
+- **局限**：沙箱无真机 WGC/DWM，F33/F52 为行为级 mock；真机验证依赖用户复测——移到桌面外后日志应出现 `抗遮挡-超界PW重绘主路径(V1.72)` 而非 `抗遮挡-WGC停帧复用WGC末帧(不碰PW·V1.71)`。若该窗口是硬件加速 DXVA 且 PW 返回非全黑陈旧帧，`_is_blank` 判不出，仍可能冻结；届时需按日志中该路径是否出现、PW 帧内容是否正确进一步定位。
+
+---
+
+## 第八十八章 V1.73 功能新增：PC投屏视频源下拉输入文本模糊过滤
+
+### 88.1 需求与现状
+
+用户要求："增加 PC投屏 视频源 下拉列表 支持 输入文本进行信息模糊过滤"。
+
+原实现是 `ttk.Combobox(state='readonly')`，只能滚动浏览。投屏源多、标题长时定位目标很慢——V1.61 已把 popdown 加高到 20 行、加宽到 450px，但"找"本身仍是线性扫描。
+
+### 88.2 实现：可编辑 Combobox + 独立过滤函数
+
+核心是把过滤逻辑抽成**模块级纯函数**，便于行为级测试（沙箱无法真实渲染 tk 事件）：
+
+```python
+def filter_capture_sources(sources, query):
+    q = (query or '').strip().lower()
+    if not q:
+        return list(sources)          # 空查询保留分组分隔行
+    terms = [t for t in q.split() if t]
+    out = []
+    for s, lab in sources:
+        if s is None:                 # 过滤时剔除分组分隔行
+            continue
+        hay = ' '.join((str(lab or ''), str(s.get('title') or ''),
+                        str(s.get('hwnd') or ''), str(s.get('kind') or ''))).lower()
+        if all(t in hay for t in terms):   # 多关键词 AND
+            out.append((s, lab))
+    return out
+```
+
+匹配字段里**完整 `title`** 是关键：显示标签在 `enumerate_capture_sources` 里被截断到 36 字（`title[:35] + '…'`），只匹配标签会漏掉标题后半段的关键词。
+
+UI 交互链（四个绑定 + 两个恢复点）：
+
+| 环节 | 实现 | 作用 |
+|---|---|---|
+| 输入 | `<KeyRelease>` → `root.after(10, _apply_source_filter)` | 实时收窄 values；延迟 10ms 让 StringVar 更新完成 |
+| 输入法 | `event.keycode == 229` 跳过 | 中文未上屏时按半截拼音不误过滤 |
+| 回车 | `<Return>` → 过滤后 `current(0)` + `_on_source_select()` | 输入完直接选中第一个匹配 |
+| 选中 | `<<ComboboxSelected>>` → `_shown_sources[sel]` 映射 | 过滤后 values 是子集，不能用 `_sources[sel]` |
+| 失焦 | `<FocusOut>` → 延迟 150ms 恢复当前源完整标签 | 避免过滤词残留在框内误导 |
+| 刷新 | `_on_refresh` → `_reset_source_filter()` | 重建列表后清空过滤态 |
+
+### 88.3 关键坑（时序与索引）
+
+- **索引错位**：这是最容易踩的坑。原 `_on_source_select` 用 `_SOURCE_COMBO.current()` 索引 `_sources`；过滤后 `values` 只有子集，`current()=2` 对应的是过滤列表第 3 项，直接索引全量 `_sources` 会切到错误源。改为维护 `_shown_sources`，`s, label = _shown_sources[sel]`。
+- **FocusOut 竞态**：点击候选项时 Tk 可能先发 `<FocusOut>` 再发 `<<ComboboxSelected>>`。若失焦处理立即恢复全量 values，`current()` 索引会被打乱 → 选不中。延迟 150ms 让选中事件先完成。
+- **刷新语义**：`_on_refresh` 保留原选择用的是全量 `_sources`，因此必须先 `_reset_source_filter()` 恢复完整 values，再 `current(keep)`，否则 keep 是按全量算的索引却落在过滤后的子集上。
+
+### 88.4 验证与局限
+
+- F53（静态 + 7 行为场景）：空查询原样返回、中文标题关键词（靠完整 title 命中）、大小写不敏感英文、多关键词 AND（`window 12345`）、无匹配空列表、分组分隔行剔除、hwnd 数字过滤。
+- F46 补 `_reset_source_filter` mock：该函数是 UI 构建闭包，F46 抽取 `_on_refresh` 函数体单独执行时不在作用域内。
+- 回归 **53 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- V1.73 exe 已本地编译：CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `e64b82461d608f59ca99a6594afc2ab181fd94b0c035b689c03bfa5dcd9aa1a2`，**未推送 GitHub / 未更新 Release**。
+- **局限**：沙箱无真实 tk 事件循环，F53 只覆盖纯过滤函数；键盘绑定、输入法组合、FocusOut 时序需在真机验证。tktk 的 `<KeyRelease>` 在某些中文输入法下可能不发 keycode=229，若中文过滤异常可改用 `<KeyPress>` 或把输入框切换为 `ttk.Entry` + 独立 Listbox 方案。
+
+---
+
+## 第八十九章 V1.74 真机五修：恢复后串口死循环根治 + 托盘显示模式切换
+
+### 89.1 需求与症状
+
+用户提交真机日志（恢复界面后）：
+
+```
+[诊断] 开始枚举串口 共1个: COM5
+[诊断] 探测端口 COM5
+COM5无法打开,请检查是否被其他程序占用
+[诊断] 枚举结束 当前ser=COM5
+MSN设备数量为0个
+[诊断] 未命中设备 Device_State=0
+（同一组 4 行重复上百次）
+```
+
+同时提出功能需求："增加在托盘区 支持 右键 可以选择 切换相应显示模式"。
+
+### 89.2 根因链：旧句柄自占用 + 无退避风暴
+
+决定性证据是日志第 4 行 **"枚举结束 当前ser=COM5"**：
+
+`Get_MSN_Device` 里 `ser = serial.Serial(port_list[i].name, 19200, timeout=2)` 抛异常时，赋值不发生，`ser` 仍指向之前成功打开过的 COM5 对象。该对象若未 close，本进程仍持有 COM5 句柄 → 下一轮 `serial.Serial('COM5')` 必然被自己占用而失败 → `Device_State` 永远回不到 1。这是典型的**失败路径不清理状态**导致的自锁。
+
+第二层放大：主循环 `while True: if Device_State == 0: Get_MSN_Device()`。`Get_MSN_Device` 仅在 `len(port_list)==0` 分支有 `sleep(1)`；端口存在但全部探测失败时只靠每个失败端口的 `sleep(0.1)`，于是 0.1s 一轮疯狂枚举——日志刷屏，且反复开关端口会不断重置 USB CDC 设备，使其签名广播窗口被反复打断，永远无法完成握手。
+
+第三层：失败日志只有笼统一句"请检查是否被其他程序占用"，无法区分 `PermissionError`（真占用）、`FileNotFoundError`（设备被拔）、`SerialException`（驱动层），排查全靠猜。
+
+### 89.3 核心规则：重枚举前释放旧句柄 + 未命中退避
+
+```python
+def _close_stale_serial_for_rescan():
+    global ser
+    if ser is not None:
+        _p = getattr(ser, 'name', _SER_LAST_PORT[0] or '?')
+        try:
+            ser.close()
+        except Exception as _e:
+            print('[串口容错] 重枚举前关闭旧句柄异常 port=%s %s: %s' % (...))
+        ser = None
+        print('[串口容错] 重枚举前已释放旧串口句柄 port=%s' % _p)
+
+def Get_MSN_Device():
+    _close_stale_serial_for_rescan()     # ← 关键：必须在枚举前
+    port_list = list(serial.tools.list_ports.comports())
+    ...
+    except Exception as _e:
+        print(name + '无法打开,请检查是否被其他程序占用'
+              + ' [%s: %s]' % (type(_e).__name__, _e))   # 异常详情
+    ...
+    else:
+        print('[诊断] 未命中设备 Device_State=0')
+        Device_State = 0
+        time.sleep(1)                    # ← 关键：端口存在但打不开也要退避
+```
+
+**与 `_ser_fail` 铁律的边界**（容易误改）：
+
+| 场景 | 是否 close | 理由 |
+|---|---|---|
+| 单次读写瞬时失败（切显示模式时 ClearCommError） | **否** | 句柄可能只是暂时无响应，close 会让它永久失效 |
+| 已判定断联、准备重枚举 | **是** | 旧句柄已无价值，不释放就占着 COM 口让重开必然失败 |
+
+### 89.4 托盘显示模式切换
+
+主路径用 tkinter 级联子菜单（中文渲染可靠，沿用 V1.61 结论）：
+
+```python
+_mode_menu = tk.Menu(m, tearoff=0)
+for _i, _name in enumerate(STATE_NAMES):
+    _mode_menu.add_command(label=_name,
+                           command=lambda _i=_i: _tray_set_mode_ui(_i))
+m.add_cascade(label='显示模式', menu=_mode_menu)
+```
+
+- `lambda _i=_i` 是必须的：晚绑定闭包会让 7 个回调全指向循环结束后的最后一个值。
+- `_tray_set_mode_ui(idx)` 运行在 UI 线程（经 `ui_call` 回投），与界面「确认」按钮 `_on_confirm()` 等价：设 `State_machine=idx` + `State_change=1`，并 `UI_STATE_COMBO.current(idx)` 同步下拉。
+- Win32 后备菜单用 `_ID_MODE_BASE=1010` + i 作命令 ID，WndProc 收到后同样 `ui_call` 回投。
+
+### 89.5 验证与局限
+
+- F54（静态 + 行为 3 场景）：旧句柄被 close 且 `ser` 置 None、close 抛异常不崩、空句柄幂等；未命中分支 `sleep(1)` 静态检查。
+- F55（静态 + 行为 3 场景）：7 状态直选、越界索引不改状态、字符串索引可转 int。
+- 修正 F39（菜单项断言含 7 模式 + 级联）、F38（AppendMenuW 调用 3→4 处）。
+- 回归 **55 PASS / 0 FAIL**（平铺 + 仓库分层）。
+- exe 已本地编译：CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `fc63b85721cb0a22bd524859024b2da219f135d19832ab152cec0a704d7e5d68`，**未推送 GitHub / 未更新 Release**。
+- **局限**：沙箱无真实 COM 口与真机 USB CDC 设备，F54 只 mock 了句柄释放逻辑，无法复现"被其他程序占用"的真实 PermissionError。真机需确认：恢复后日志不再重复刷"COM5无法打开"，而是出现 `[串口容错] 重枚举前已释放旧串口句柄 port=COM5` 并重新命中设备。若新日志的异常详情显示非占用类错误（如 FileNotFoundError=设备被拔），则根因不在本版修复范围。托盘子菜单为真机 GUI 交互，沙箱仅验证回调状态机，需用户实测中文字体渲染与点击响应。
+
+---
+
+## 第九十章 V1.75：托盘显示模式菜单优化（一级菜单 + ✔ 标注 + 重复不切换）
+
+### 90.1 需求缘起
+
+用户 V1.74 真机反馈三条：① 显示模式不要二级菜单；② 放到「恢复」上方；③ 当前模式前加 ✔ 标注，重复选择不再切换。V1.74 的 `add_cascade` 二级菜单需两级点击，这是本次要根治的交互冗余。
+
+### 90.2 核心改动（证据：源码）
+
+`_tk_tray_menu_ui` 主路径——移除级联子菜单，7 模式作为一级菜单列在「恢复」上方，当前模式加 ✔：
+
+```python
+m = tk.Menu(root, tearoff=0)
+_cur_mode = State_machine if 0 <= State_machine < len(STATE_NAMES) else -1
+for _i, _name in enumerate(STATE_NAMES):
+    _mark = '✔ ' if _i == _cur_mode else '  '
+    m.add_command(label=_mark + _name,
+                  command=lambda _i=_i: _tray_set_mode_ui(_i))
+m.add_command(label='恢复', command=_tray_restore_ui)
+m.add_command(label='关于', command=_tray_about_ui)
+m.add_separator()
+m.add_command(label='退出', command=_tray_exit_ui)
+```
+
+菜单顺序：`7 模式 → 恢复 → 关于 → 分隔线 → 退出`。非当前项用 `'  '`（两空格）占宽，保证 ✔ 项与其余项文字左边缘对齐。`lambda _i=_i` 默认参数绑定继续保留（晚绑定陷阱）。
+
+`_tray_set_mode_ui`——重复选择拦截（V1.75 核心）：
+
+```python
+if idx == State_machine:                       # V1.75: 重复选择不再切换
+    print('[托盘] 已是当前模式【%s】，跳过重复切换' % STATE_NAMES[idx])
+    return
+State_machine = idx
+State_change = 1
+```
+
+关键：命中重复时**不写 `State_change`**。若误写 `State_change=1`，主循环会重绘当前模式，用户看到的是一次无意义的画面刷新/抖动——这正是 V1.71 花大力气根治的抖动脉冲同源问题。
+
+Win32 后备菜单 `_tray_show_win32_menu` 同步：模式循环移到 `恢复` 之前，`_mark + _name` 同样加 ✔，`AppendMenuW` 调用节点数仍为 4（循环 1 + 恢复/关于/退出各 1），故 F38 AST 断言不变。
+
+### 90.3 局限与真机验证点
+
+- **局限**：沙箱无真实 Tk 事件循环与托盘，F39/F55 只验证菜单项构造与回调状态机，无法验证 ✔ 字形（U+2714）在真机系统字体下的渲染。若某字体缺该字形显示成方框，可替换为 `√`（U+221A）或 `*`，改 `_mark` 一处即可。
+- 真机需确认：右键托盘菜单中 7 模式直接出现在「恢复」上方（无二级展开）；当前模式项带 ✔ 且对齐正常；点击当前模式项后无重绘/抖动，日志出现 `[托盘] 已是当前模式【…】，跳过重复切换`；点击其他模式正常切换并同步界面下拉。
+- 回归 **55 PASS / 0 FAIL**（平铺 + 仓库分层）；exe CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `05badffacc3faf732a86e3c54b6dd20b103c00b646ed791f5e3431328ccae1e4`，**未推送 GitHub / 未更新 Release**。
+
+---
+
+## 第九十一章 V1.76：中文输入过滤根治与投屏源工具窗排除
+
+### 91.1 需求缘起
+
+用户 09:47 真机日志反馈两条：① 投屏来源仍不支持输入过滤；② 显示源不用显示工具窗（作用不大）。日志 `投屏来源已刷新：显示器 + 100 个应用窗体`，列表被工具窗塞满。
+
+### 91.2 问题一根因与修复：中文输入法 keycode 229 被一刀切
+
+V1.73 的过滤链：
+
+```python
+def _on_source_key(event=None):
+    if getattr(event, 'keycode', 0) == 229:   # ← 致命
+        return
+    root.after(10, _apply_source_filter)
+_SOURCE_COMBO.bind('<KeyRelease>', _on_source_key)
+```
+
+- `229` 是 Windows 的 `VK_PROCESSKEY`，**中文/日文等 IME 的所有按键都报这个 keycode**。
+- 意图是跳过"拼音未上屏的半截组合"，实际效果是把中文输入过滤整个禁用——而用户投屏源几乎全是中文标题（哪吒 / 微信 / 企业微信）。
+- 这是典型的"用输入事件层判断输入法状态"陷阱：该层拿不到 IME 上屏语义。
+
+**V1.76 改法**——把触发源从"键盘事件"换成"文本变量变化"：
+
+```python
+_var.trace_add('write', _on_source_var_write)   # 主触发
+
+def _on_source_var_write(*_args):
+    if _filt_guard[0]:
+        return
+    root.after(10, _apply_source_filter)
+
+def _on_source_key(event=None):
+    root.after(30, _apply_source_filter)          # 兜底，不再判 229
+```
+
+- `StringVar` 只在字符真正写入时变化：拼音组合过程中变量不变（天然不误触发），上屏后变量变化（触发过滤）——比 keycode 判断准确得多。
+- `_filt_guard`：程序设值（`_reset_source_filter` / 选中回填）时屏蔽 trace，避免 `_var.set → trace → 过滤 → 改 values` 递归。
+- 诊断日志 `[投屏过滤] 查询=%r 命中=%d/%d`，真机可直接确认中文是否触发。
+
+### 91.3 问题二根因与修复：纯工具窗纳入投屏源
+
+`enumerate_windows` 的 `is_float` 分支原样把 `is_tool or is_layered` 的窗口全纳入，`【工具窗】`标签大量涌入。真机日志 100 个窗体上限就是这么来的。
+
+**V1.76 改法**——分支开头精准排除纯工具窗：
+
+```python
+is_float = is_tool or is_layered
+if is_float:
+    if not include_hidden: ...
+    if is_tool and not is_layered:        # V1.76
+        _skip('工具窗已排除')
+        return True
+    ...
+```
+
+- **必须带 `not is_layered`**：`WS_EX_LAYERED` 分层窗可能是透明歌词条（V1.67 核心需求），不能误伤。
+- eslyric 歌词窗由 `is_lyrics_app`（类名含 `eslyric`）在 `is_float` 之前单独捞回并标 `【歌词窗】`；横条无标题歌词窗由 `is_lyrics_bar` 在普通窗分支捞回。两条歌词路径都不依赖工具窗，排除纯工具窗不回退歌词能力。
+
+### 91.4 验证与局限
+
+- F56：抽取 4 个过滤链函数到闭包工厂，mock `StringVar.set()` 触发 trace，验证中文上屏能注册并命中过滤、keycode 229 事件不再被跳过、`_filt_guard` 屏蔽程序设值。
+- F57：mock 纯工具窗 / 分层窗 / eslyric 歌词窗，验证前者被排除、后两者保留。
+- F53 静态断言同步更新（`filter_capture_sources(_sources, _query)`、trace 注册、`keycode == 229 not in src`）。
+- 回归 **57 PASS / 0 FAIL**（平铺 + 仓库分层）；exe CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `1353b0a97d355eff77b2281ec151a3cb736351b4b480f0dde7404139fc748d76`，**未推送 GitHub / 未更新 Release**。
+- **局限**：沙箱无真实 Tk 事件循环与 IME，F56 只验证 trace 回调逻辑与函数语义，不代表真机 IME 的每一款输入法都走 `StringVar` 变化路径。真机请确认：中文输入时日志出现 `[投屏过滤] 查询='哪吒' 命中=N/M`，且下拉实时收窄；若某输入法仍不触发，需抓该输入法的 keycode/trace 行为再针对性适配。工具窗排除后请确认 eslyric 歌词窗仍在下拉里（走 `【歌词窗】`）。
+
+---
+
+## 第九十二章 V1.77：托盘电子计时二级菜单与标题重构标记
+
+### 92.1 需求缘起
+
+用户 10:05 提两条：① 托盘「电子计时」支持二级菜单，可选开始/暂停/重置，二级菜单不标识当前选中；② 程序窗口名称显示当前版本 released 次数标记重构进度。经确认「次数」口径取**重构批次数**（当前 r17），非 GitHub Release 数。
+
+### 92.2 核心改动一：电子计时二级菜单（证据：源码）
+
+菜单结构（tkinter 主路径）——显示模式保持一级带 ✔，电子计时用 cascade：
+
+```python
+for _i, _name in enumerate(STATE_NAMES):
+    _mark = '✔ ' if _i == _cur_mode else '  '
+    m.add_command(label=_mark + _name,
+                  command=lambda _i=_i: _tray_set_mode_ui(_i))
+_timer_menu = tk.Menu(m, tearoff=0)
+_timer_menu.add_command(label='开始', command=lambda: _tray_timer_ui('start'))
+_timer_menu.add_command(label='暂停', command=lambda: _tray_timer_ui('pause'))
+_timer_menu.add_command(label='重置', command=lambda: _tray_timer_ui('reset'))
+m.add_cascade(label='电子计时', menu=_timer_menu)
+```
+
+**为何子项无 ✔**：显示模式是**状态**（当前生效一个，需 ✔ 标记），计时操作是**命令**（一次性动作，无"当前选中"概念）。用户明确要求区分，故计时子项 label 用纯字面量。
+
+`_tray_timer_ui(op)` 复用核心计时函数，非计时态先切模式：
+
+```python
+def _tray_timer_ui(op):
+    global State_machine, State_change
+    if op == 'start':
+        # 读 TIMER_WIDGETS[:3]（时/分/秒 Spinbox）
+        if State_machine != 6:          # 不在电子计时模式 → 先切过去
+            State_machine = 6
+            State_change = 1
+            UI_STATE_COMBO.current(6)
+        timer_start(h, m, s, countdown)
+    elif op == 'pause':  timer_pause()
+    elif op == 'reset':  timer_reset()
+    State_change = 1                    # 主循环刷新显示
+```
+
+关键：切模式是必要的——否则托盘点"开始"后计时在跑但屏幕不显示（主循环只在状态6调 `show_PC_timer`），用户会以为没生效。
+
+Win32 后备菜单同步：新增 `_MF_POPUP=0x10`，`CreatePopupMenu` 建子菜单挂 3 项，命令 ID `_ID_TIMER_START/PAUSE/RESET=1020~1022`，WM_COMMAND 里 `cmd in (...)` 路由回 UI 线程。
+
+### 92.3 核心改动二：窗口标题重构标记（证据：源码）
+
+```python
+REBUILD_COUNT = 17   # 版本记录 V1.61r17 的 NN；每次重构 +1
+...
+root.title('USB屏幕助手 V1.61 (重构%d次)  ·  60fps  ·  状态可选' % REBUILD_COUNT)
+```
+
+集中为单一常量——避免标题文案散落多处、重构时漏改。F59 用 AST 提取 `root.title` 的 `BinOp(Mod)` 模板，字面求值 `% 17`，验证渲染出「重构17次」。
+
+### 92.4 局限与真机验证点
+
+- **局限**：沙箱无真实 Tk 事件循环与 Win32 托盘，F58 只验证 `_tray_timer_ui` 函数语义与静态菜单结构，无法验证真机 cascade 展开/中文渲染。
+- 真机需确认：右键托盘 → 「电子计时」直接展开三项（开始/暂停/重置）且无 ✔；点开始时若不在电子计时模式会自动切过去并显示计时画面；暂停/重置即时生效；窗口标题显示「(重构17次)」。
+- 回归 **59 PASS / 0 FAIL**（平铺 + 仓库分层）；exe CArchive **983 条目**，tcl/tk/wgc/base 齐全，sha256 `d53a0b754e0776967e152afe25e0f8a1e03bc5c8791cc3a182e0c6df1b7b6289`，**未推送 GitHub / 未更新 Release**。
+
+---
+
+## 第九十三章 V1.78：WGC 近黑帧拦截根治 PC投屏随机黑闪
+
+### 93.1 症状与定性（真机反馈）
+
+用户 11:05 反馈「PC投屏有时会屏闪」。经两项确认锁定场景：**应用窗体 + 抗遮挡开启**，症状为**视频持续播放中整屏随机黑一下再恢复**。这不是 V1.71 的帧源横跳（PW 错误帧污染）、也不是 V1.72 的超界冻结，而是 **WGC 单一帧源内部的偶发黑帧**。
+
+### 93.2 根因（证据：源码 + 现象推理）
+
+WGC 抓 DXVA 硬件加速视频窗，在转场/关键帧切换瞬间会推一帧"近黑合成表面"——整帧几乎全黑，但零星像素（光标、边框、解压残影）让 `max` 到 20~80。而抓屏链路的黑帧守卫只有 `_is_blank`：
+
+```python
+def _is_blank(frm):
+    return bool(np.max(frm) <= 8)     # 只判纯黑
+```
+
+`max>8` 的近黑帧绕过此判据 → 被当有效帧 `_cache` 并投到 LCD → 整屏黑一下；下一帧 WGC 恢复推正常帧 → 又亮。视频持续播放中随机闪，正是孤立近黑帧的特征。
+
+排除项：差量压缩 `Screen_Date_Process` 是块内众数编码，输入黑才输出黑，不产生黑帧；显示器投屏走 mss/dxcam，与 WGC 无关（用户已确认是应用窗体）。
+
+### 93.3 核心改动（证据：源码）
+
+**1. 双判据近黑帧识别**（避免误伤夜景暗场）：
+
+```python
+def _is_near_black_frame(frm, mean_th=12.0, bright_ratio_th=0.004):
+    gray = 加权灰度(frm)
+    mean_v = float(np.mean(gray))
+    if mean_v >= 12: return False          # 均值够高 → 正常帧
+    bright_ratio = float(np.mean(gray >= 90))
+    return bright_ratio < 0.004            # 高亮像素<0.4% → 近黑残影
+```
+
+真实夜景/暗场有灯光、字幕、人物轮廓，`gray>=90` 占比远高于 0.4%，不误伤；近黑残影只有零星几点，占比极低。
+
+**2. 连续帧计数守卫**（孤立拦截、连续放行）：
+
+```python
+def _near_black_guard(frm):
+    if not _is_near_black_frame(frm):
+        self._near_black_streak = 0        # 正常帧清零
+        return False
+    self._near_black_streak += 1
+    return self._near_black_streak < 3     # 第1~2帧拦截，第3帧起放行
+```
+
+- 孤立 1~2 帧黑闪 → 拦截，`_reuse_last` 复用上一帧（同源同尺寸，不闪），**不写缓存**（避免污染缓存链）。
+- 连续 >=3 帧近黑 → 视为真实暗场放行，避免夜景永久卡在旧帧。
+- 换窗口 `_near_black_streak=0`，不跨窗口继承。
+
+**3. 挂载点**：只在 anti_occlusion 的 WGC 两处返回点（新鲜帧主路径 + 停帧复用末帧）调用 guard；无上一帧可复用时返回 None，让上层保留 LCD 画面而不投黑帧。歌词/显示器/PrintWindow 路径不受影响。诊断日志 `抗遮挡-WGC近黑帧拦截复用上一帧(V1.78)` 供真机确认。
+
+### 93.4 验证与局限
+
+- F60：抽取真实 `_is_near_black_frame`，验证近黑残影/纯黑/正常亮帧/夜景暗场 4 类判定 + 连续计数语义（孤立拦截/连续放行/正常清零）。
+- 修正 6 处旧测试的 `_is_blank` 抽取命名空间，注入 `_is_near_black_frame` 恒 False mock（旧测试不覆盖近黑逻辑）。
+- F59 改为动态读取 `REBUILD_COUNT`（本批 r18），标题显示「重构18次」。
+- 回归 **60 PASS / 0 FAIL**；exe CArchive **983 条目**，sha256 `463ac035fa3db68b1c2b9f747307f619ce95f6f8d9a7b368200344d3279ab2f5`，**未推送 GitHub / 未更新 Release**。
+- **局限**：沙箱无真机 WGC/DXVA，阈值（均值 12 / 高亮占比 0.4%）基于现象推理设定。真机若仍偶发黑闪，需抓日志看是否出现 `抗遮挡-WGC近黑帧拦截复用上一帧(V1.78)` 及对应帧的亮度统计（可临时加 detail 打印均值/占比），据此微调阈值；若真实极暗夜景被误拦截（画面卡旧帧），同样按日志放宽高亮占比阈值。
+
+---
+
+## 第九十四章 V1.79：带宽保护稳帧根治帧率横跳导致的投屏闪/顿
+
+### 94.1 现象与日志证据
+
+用户报告 PC 投屏视频播放中随机闪/顿，提交屏闪时日志。关键信号（与源码逐条对照）：
+
+| 日志信号 | 源码含义 | 判定 |
+|---|---|---|
+| 抓屏路径全是 `抗遮挡-WGC主路径`、帧龄 0.0s | 帧源稳定，无 PW 兜底/超界/停帧复用 | 帧源正常 |
+| **近黑帧拦截日志一条都没有** | `_near_black_guard()` 全返回 False | V1.78 那类近黑合成表面**没复现**（已证伪） |
+| `单帧处理 17~35ms 超 16.7ms`（第13600~25100次持续） | 截图线程长期过载 | 症状 |
+| `帧长 16092B→36558B`、`降帧 55→24fps`、`帧长 26844B→33fps`… | 帧长随画面复杂度突变，帧率在 23~55fps 反复横跳 | **真凶** |
+
+### 94.2 根因（逆向追踪）
+
+带宽保护旧逻辑（`capture_loop_60fps`）：
+```python
+if len(frame_data) > MAX_FRAME_BYTES:              # 15000
+    safe_fps = max(5, int(USB_CDC_BW / len(frame_data)))   # 900000/帧长
+    if safe_fps < cur_fps:
+        cur_fps = safe_fps; limiter.interval = 1.0/cur_fps
+elif cur_fps < TARGET_FPS and len(frame_data) < 12000:
+    cur_fps = min(60, cur_fps + 1); limiter.interval = 1.0/cur_fps
+```
+`Screen_Date_Process` 的差量压缩帧长由画面复杂度决定（视频转场时非背景像素暴涨 → 帧长冲到 37KB）。旧逻辑对**每个超预算帧立即重算帧率**，帧长一降又逐帧 +1 回升 → 帧率锯齿式横跳（24↔55fps）。下位机 LCD 刷新节奏被反复打乱，表现为随机闪/顿。这是"数据流忽快忽慢"问题，与"抓错帧"（V1.71/72/78）是不同类。
+
+### 94.3 修复规则
+
+1. 新增纯函数 `bandwidth_stable_fps(state, frame_len)`：
+   - 滑动平均帧长 `BW_AVG_WINDOW=8`：单帧突刺被平均稀释，不立即改帧率；
+   - 滞回双阈值：平均帧长 `<0.70*预算(10500B)` 才升帧、`>1.15*预算(17250B)` 才降帧，中间区不动；
+   - 稳定期 `BW_HOLD_FRAMES=90`：一次调整后 90 帧内不重复调整，杜绝锯齿；
+   - 降帧一次到位留 15% 余量（`BW_DOWN_MARGIN=0.85`），下限 20fps（旧 `max(5)` 过低会卡成幻灯片）。
+2. `capture_loop_60fps` 用该函数替换旧逐帧逻辑，诊断日志标注 `(V1.79)`。
+3. 单帧超时预算改为 `1000/cur_fps`（随当前稳态帧率），降帧后不再拿 16.7ms 误报。
+
+**放弃的方案**：`Screen_Date_Process` numpy 向量化。F2 要求与原始字节码逐字节等价；该函数 `result %= ...` 连续取模会修改后续比较基准（`if v != result` 用的是被改过的最低字节），众数 `max(set(cmp_use), key=cmp_use.count)` 依赖 set 迭代顺序，numpy 下并列无法保证等价。帧长 37KB 是原始压缩固有特征，靠稳帧消化而非改压缩。
+
+### 94.4 构建修复（重要）
+
+Wine 下 `import tkinter` 失败（`Tcl wasn't installed properly`），PyInstaller 6.22.3 的 `tcl_tk` 自动探测 `available=False`，前三次构建只打出 **57 条目坏包**（缺 `_tcl_data`/`_tk_data`，GUI 无法启动）。修复：`MSU2_final.spec` 用 `datas` 手动把 `tcl8.6`/`tk8.6` 打进 `_tcl_data`/`_tk_data`，新增 `tk_env_hook.py` runtime hook 在 exe 启动早期设 `TCL_LIBRARY`/`TK_LIBRARY`。最终 CArchive **1069 条目**。
+
+### 94.5 验证与局限
+
+- F61：抽取真实 `bandwidth_stable_fps` 函数，验证单帧突刺不改帧率 / 持续超预算降帧 / 稳定期锁定 / 滞回中间区不动 / 升帧 +1 并锁定 / 16KB↔37KB 日志序列帧率切换次数 ≤8（实测 1 次）。
+- 回归 **61 PASS / 0 FAIL**（平铺 + 仓库分层两种布局）。
+- exe CArchive **1069 条目**，tcl/tk/wgc/base 齐全，sha256 `13b2fce991ffc4df8de0b51e586c9292a42d4998005319eeb24eeca566e2a6d6`，**未推送 GitHub / 未更新 Release**。
+- **局限**：Wine/Xvfb 沙箱无法真机验证 WGC/DXVA 与下位机 LCD 刷新，"帧率横跳导致闪"是基于日志时间序列的最合理推断，非物理层直接观测。真机需确认闪是否消失，并看新日志 `带宽保护: 平均帧长…降帧至…fps 稳定90帧(V1.79)` 是否出现、帧率是否不再横跳；若仍闪，则需在下位机侧查接收缓冲与 LCD 刷新时序。**构建验证**：Wine/Xvfb 下 V1.79 与历史 V1.60 exe 均报 `Failed to start embedded python interpreter`（沙箱缺 Win32 API 所致），非本 exe 打包问题。
