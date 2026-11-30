@@ -16,7 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
-修复批次 : V1.79（真机七修：根治带宽保护帧率横跳导致的投屏随机闪/顿——日志铁证 帧长16KB↔37KB突变使旧逻辑在24↔55fps反复横跳；带宽决策改为滑动平均帧长+滞回双阈值+稳定期锁定，单帧突刺不再立即改帧率，帧率一次降到位后稳住;超时警告预算随当前帧率;源码文件名沿用 V1.61）
+修复批次 : V1.80（真机八修：① 根治切换视频源后设备丢失——抓屏无帧(投屏源问题)不再累加 Screen_Error 误判 Device_State=0 触发串口重枚举，移除重复 Thread1.start()，握手响应改子串搜索容忍残留 \x00MSN01；② 根治 ComicsViewer 轮播屏闪——超界 PW 节流间隙改为复用 PW 末帧，不再掉到超界 WGC 黑边帧，帧源不再 PW↔WGC 逐帧横跳。V1.79 稳帧带宽保护保留;源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -288,8 +288,8 @@ _ID_TIMER_START = 1020       # V1.77: 托盘「电子计时」二级菜单命令
 _ID_TIMER_PAUSE = 1021
 _ID_TIMER_RESET = 1022
 # V1.77: 重构批次数——窗口标题显示，用于标记当前重构进度。
-# 与版本记录 V1.61rNN 的 NN 一致：V1.72=r12 … V1.79=r19。每次重构 +1。
-REBUILD_COUNT = 19
+# 与版本记录 V1.61rNN 的 NN 一致：V1.72=r12 … V1.80=r20。每次重构 +1。
+REBUILD_COUNT = 20
 # V1.61: 「关于」信息（完善者 / GitHub 地址）——集中为常量，发布前改这里即可
 # 完善者身份 + 开源仓库 + Release 下载页，程序内「关于」对话框完整展示。
 GITHUB_URL = 'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource'
@@ -2420,7 +2420,20 @@ class DisplayCapture:
                             self._frame_kind_ts = now
                             self._pw_has_frame = True
                             return _cache(_p, '抗遮挡-超界PW重绘主路径(V1.72)')
-                    # PW 无有效帧 → WGC 新鲜帧回退（超界时 WGC 可能是黑边，仅兜底）
+                    # V1.80 根治 ComicsViewer 轮播屏闪（真机日志铁证）：
+                    #   旧版 PW 有 0.12s 节流，节流间隙直接掉到下方 WGC 回退；
+                    #   而超界时 WGC 抓 DWM 合成表面是黑边/陈旧帧，于是帧源在
+                    #   「抗遮挡-超界PW重绘主路径」↔「抗遮挡-WGC回退(超界)」
+                    #   逐帧横跳 = 肉眼可见屏闪。
+                    #   新规则：PW 曾成功出帧的窗口(_pw_has_frame=True)，节流间隙
+                    #   复用 PW 自己的末帧（同帧源、不横跳）；PW 仍每 0.12s 持续
+                    #   重试，成功即刷新缓存，故不会冻结。WGC 回退仅保留给
+                    #   PW 从未成功过的窗口（与 V1.71 未超界 WGC trusted 对称）。
+                    if getattr(self, '_pw_has_frame', False):
+                        held = _reuse_last('抗遮挡-超界PW节流复用PW末帧(V1.80)')
+                        if held is not None:
+                            return held
+                    # PW 从未成功过的窗口 → WGC 新鲜帧回退（超界时 WGC 可能是黑边，仅兜底）
                     if wgc_ensure(hwnd) == 'ready':
                         frm = wgc_get_frame(max_age=2.5, allow_stale=False)
                         if frm is not None and not _is_blank(frm):
@@ -4691,19 +4704,20 @@ def show_PC_Screen():
             u_time = time.time() - u_time
             Screen_Error = 0
         else:
+            # V1.80 根治「切换视频源后设备丢失」：
+            # 抓屏线程没产出帧（目标窗体关闭/超界无帧/WGC 停帧）是【投屏源问题】，
+            # 与 USB 串口设备是否在线完全无关。旧版累加 Screen_Error>1000 就执行
+            #   Device_State=0 → _CAPTURE_STOP.set() → Thread1.start() 三连：
+            #   ① 把 LCD 设备误判为断联 → 主循环进 Get_MSN_Device 重枚举 → COM5 反复丢失；
+            #   ② 抓屏线程早在 Get_MSN_Device 里启动过，这里再 start() 必然 RuntimeError
+            #      → 日志「警告,无法创建截图线程」；
+            #   ③ 重枚举打断设备握手窗口 → 签名残留 \x00MSN01 → 「无法连接」。
+            # 新规则：无帧只记数 + 低频提示；设备链路健康完全交给串口自身的
+            #   _ser_fail/_ser_try_reconnect 负责，投屏源与设备链路彻底解耦。
             Screen_Error = Screen_Error + 1
-            if Screen_Error > 1000:
-                Device_State = 0
-                _CAPTURE_STOP.set()
-
-
-                try:
-                    Thread1.start()
-                except:
-                    print('警告,无法创建截图线程')
-
-                time.sleep(0.001)
-                return None
+            if Screen_Error == 1000 or Screen_Error % 2000 == 0:
+                print('[投屏提示] 抓屏线程暂未产出帧(投屏源问题,不影响设备链路) 计数=%d'
+                      % Screen_Error)
             return None
 
 
@@ -4722,7 +4736,7 @@ def UI_Page():
     global UI_BURN_WIDGETS, UI_BURN_VISIBLE, _SOURCE_COMBO, _SOURCE_BTN
     global UI_ROOT, _UI_RUNNING, Show_W, Show_H, TIMER_WIDGETS
     root = tk.Tk()
-    # V1.77: 标题显示当前重构批次数，标记重构进度（r12=V1.72 … r17=V1.77）
+    # V1.77: 标题显示当前重构批次数，标记重构进度（r12=V1.72 … r20=V1.80）
     root.title('USB屏幕助手 V1.61 (重构%d次)  ·  60fps  ·  状态可选' % REBUILD_COUNT)
     size_show = pyautogui.size()
     Show_X = int(size_show.width / 2) - int(Show_W / 2)
@@ -5581,7 +5595,11 @@ def Get_MSN_Device():
                             recv2 = recv_raw.decode('gbk')
                         except Exception:
                             recv2 = ''
-                        if len(recv2) >= 6 and ord(recv2[0]) == 0 and recv2[1:6] == 'MSNCN':
+                        # V1.80: 握手响应改为子串搜索，容忍缓冲区残留的上轮广播字节。
+                        ## 真机日志铁证：recv_raw=b'\x00MSN01\x00MSNCN'——旧版严格要求
+                        ## recv2[0]==0 且 recv2[1:6]=='MSNCN'，残留 \x00MSN01 在前导致
+                        ## 误判「MSN设备1无法连接」。只要数据里出现 \x00MSNCN 即握手成功。
+                        if '\x00MSNCN' in recv2:
                             print('MSN设备' + str(len(My_MSN_Device)) + '——' + port_list[i].name + '连接完成')
                         else:
                             print('MSN设备' + str(len(My_MSN_Device)) + '无法连接,请检查连接是否正常')

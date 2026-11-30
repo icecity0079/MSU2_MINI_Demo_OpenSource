@@ -3533,6 +3533,187 @@ report('F61 V1.79：稳帧带宽保护(滑动平均+滞回+稳定期，根治帧
        f61_static and f61_behavior,
        f'静态={f61_static} 行为={f61_behavior}')
 
+# ---------- F62 V1.80：切换视频源后设备丢失根治(投屏源与设备链路解耦) ----------
+# 真机日志铁证：切换投屏源→目标窗体关闭→抓屏线程无帧→Screen_Error累加>1000
+# →Device_State=0(误判断联)→串口重枚举→COM5反复丢失 + 重复 Thread1.start 报错。
+_node62 = next(n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == 'show_PC_Screen')
+_src62 = ast.get_source_segment(src, _node62)
+# 用 AST 精确判定"实际语句"，避免注释里解释旧代码时提到的名字误伤字符串匹配
+_calls62 = [n for n in ast.walk(_node62) if isinstance(n, ast.Call)]
+def _is_call62(name, attr):
+    return any(isinstance(c.func, ast.Attribute) and c.func.attr == attr and
+               isinstance(c.func.value, ast.Name) and c.func.value.id == name
+               for c in _calls62)
+_no_thread_start62 = not _is_call62('Thread1', 'start')
+_no_stop_set62 = not _is_call62('_CAPTURE_STOP', 'set')
+_no_dev_zero62 = not any(
+    isinstance(n, ast.Assign) and
+    any(isinstance(t, ast.Name) and t.id == 'Device_State' for t in n.targets) and
+    isinstance(n.value, ast.Constant) and n.value.value == 0
+    for n in ast.walk(_node62))
+f62_static = (
+    "def show_PC_Screen():" in src and
+    _no_thread_start62 and                          # 删除重复线程启动
+    _no_dev_zero62 and                              # 无帧不再误判断联
+    _no_stop_set62 and
+    '[投屏提示]' in _src62 and                     # 保留低频提示
+    'Screen_Error = Screen_Error + 1' in _src62
+)
+f62_behavior = False
+try:
+    _mod62 = ast.Module(body=[_node62], type_ignores=[])
+    ast.fix_missing_locations(_mod62)
+    _code62 = compile(_mod62, '<f62-show>', 'exec')
+
+    class _Stop62:
+        def __init__(self): self.sets = 0
+        def set(self): self.sets += 1
+
+    _stop62 = _Stop62()
+    _prints62 = []
+    _ns62 = {
+        'time': types.SimpleNamespace(time=lambda: 0.0),
+        'print': lambda *a, **k: _prints62.append(' '.join(str(x) for x in a)),
+        'SER_Write': lambda d: None,
+        'LCD_ADD': lambda *a: None,
+        'Device_State': 1, 'G_screnn0_OK': 0, 'G_screnn1_OK': 0,
+        'Screen_Error': 0, 'State_change': 0,
+        'size_USE_X1': 160, 'size_USE_Y1': 80,
+        '_CAPTURE_STOP': _stop62,
+    }
+    exec(_code62, _ns62)
+    for _ in range(2500):                          # 模拟持续无帧 2500 次
+        _ns62['show_PC_Screen']()
+    ok62_state = (_ns62['Device_State'] == 1)      # 设备状态不受影响
+    ok62_stop = (_stop62.sets == 0)                # 不停止采集线程
+    ok62_log = any('[投屏提示]' in p for p in _prints62)
+    ok62_count = (_ns62['Screen_Error'] == 2500)   # 仍记数供诊断
+    f62_behavior = ok62_state and ok62_stop and ok62_log and ok62_count
+    if not f62_behavior:
+        print(f'  F62 子项: state={ok62_state} stop={ok62_stop} '
+              f'log={ok62_log} count={ok62_count}({_ns62["Screen_Error"]})')
+except Exception as _e:
+    print('  F62 行为异常: %s' % _e)
+report('F62 V1.80：切换视频源后设备丢失根治(无帧不误判断联/不重启线程)',
+       f62_static and f62_behavior,
+       f'静态={f62_static} 行为={f62_behavior}')
+
+# ---------- F63 V1.80：握手响应子串搜索(容忍 \x00MSN01 残留) ----------
+f63_static = (
+    "'\\x00MSNCN' in recv2" in src and              # 新：子串搜索
+    "recv2[1:6] == 'MSNCN'" not in src and          # 旧：严格前缀已删
+    "[诊断] 握手响应 raw=%r" in src
+)
+f63_behavior = False
+try:
+    _raw63 = b'\x00MSN01\x00MSNCN'                 # 真机日志铁证残留字节
+    _recv263 = _raw63.decode('gbk')
+    ok63_hit = ('\x00MSNCN' in _recv263)           # 新逻辑命中
+    ok63_old_reject = (_recv263[1:6] != 'MSNCN')   # 旧逻辑会误判失败
+    _clean63 = b'\x00MSNCN'.decode('gbk')
+    ok63_clean = ('\x00MSNCN' in _clean63)         # 干净响应仍命中
+    _noise63 = b'\x00MSN01'.decode('gbk')
+    ok63_noise = ('\x00MSNCN' not in _noise63)     # 无签名不误命中
+    f63_behavior = (ok63_hit and ok63_old_reject and
+                    ok63_clean and ok63_noise)
+    if not f63_behavior:
+        print(f'  F63 子项: hit={ok63_hit} old_reject={ok63_old_reject} '
+              f'clean={ok63_clean} noise={ok63_noise}')
+except Exception as _e:
+    print('  F63 行为异常: %s' % _e)
+report('F63 V1.80：握手响应子串搜索(容忍上轮广播残留 \\x00MSN01)',
+       f63_static and f63_behavior,
+       f'静态={f63_static} 行为={f63_behavior}')
+
+# ---------- F64 V1.80：超界 PW 节流间隙复用 PW 末帧(根治轮播屏闪) ----------
+f64_static = (
+    "'抗遮挡-超界PW节流复用PW末帧(V1.80)'" in src and
+    "if getattr(self, '_pw_has_frame', False):" in src and
+    "'抗遮挡-WGC回退(超界)'" in src and            # WGC 回退仍保留给 PW 未成功窗口
+    'self._pw_has_frame = False' in src            # 换窗口重置仍在
+)
+f64_behavior = False
+_ct14_saved, _pl14_saved = sys.modules.get('ctypes'), sys.platform
+try:
+    fake_ct14 = types.ModuleType('ctypes')
+    gu14, gg14 = _U32Print(), _GDI()
+    fake_ct14.windll = types.SimpleNamespace(user32=gu14, gdi32=gg14)
+    fake_ct14.create_string_buffer = _RawBuf
+    fake_ct14.byref = lambda x: x
+    wt14 = types.ModuleType('ctypes.wintypes'); wt14.RECT = _Rect3
+    fake_ct14.wintypes = wt14
+    sys.modules['ctypes'] = fake_ct14
+    sys.platform = 'win32'
+
+    class _Clock14:                                # 固定时钟——可控节流期
+        def __init__(self): self.t = 100.0
+        def time(self): return self.t
+    ns14 = {'sys': sys, 'np': np, 'print': print, 'time': _Clock14(),
+            '_is_layered_hwnd': lambda h: False}
+    blank14 = ast.Module(body=[_f21_node('_is_blank')], type_ignores=[])
+    ast.fix_missing_locations(blank14)
+    exec(compile(blank14, '<f64-blank>', 'exec'), ns14)
+    ns14['_is_near_black_frame'] = lambda *a, **k: False
+    ns14['wgc_ensure'] = lambda h: 'ready'
+    ns14['wgc_get_frame'] = lambda *a, **k: np.full((3, 4, 3), 10, dtype=np.uint8)
+    cls14 = next(n for n in tree.body
+                 if isinstance(n, ast.ClassDef) and n.name == 'DisplayCapture')
+    cm14 = ast.Module(body=[cls14], type_ignores=[]); ast.fix_missing_locations(cm14)
+    exec(compile(cm14, '<f64-cap>', 'exec'), ns14)
+
+    cap14 = ns14['DisplayCapture'](backend='mss', mss_module=_MSSMod())
+    cap14._window_rect = lambda h: (0, 0, 4, 3)
+    paths14 = []
+    cap14._diag_capture = lambda h, p, d='': paths14.append(p)
+    cap14.grab_rect = lambda r: np.full((3, 4, 3), 99, dtype=np.uint8)
+    cap14.rect_outside_screen = lambda r: True     # 超界
+
+    # 场景1：PW 曾成功(末帧=90) + 节流期内 + WGC有帧(10)
+    #        → 必须复用 PW 末帧(90)，绝不掉到 WGC 回退(10)。
+    cap14._pw_has_frame = True
+    cap14._frame_kind_hwnd = 88                    # 避免换窗口重置标记
+    cap14._last_window_hwnd = 88
+    cap14._last_window_frame = np.full((3, 4, 3), 90, dtype=np.uint8)
+    cap14._pw_retry_ts = 100.0                     # now=100 → 节流期内
+    paths14.clear()
+    f1_14 = cap14.grab_window(88, anti_occlusion=True)
+    ok64_reuse = (f1_14 is not None and int(f1_14[0, 0, 0]) == 90 and
+                  '抗遮挡-超界PW节流复用PW末帧(V1.80)' in paths14 and
+                  '抗遮挡-WGC回退(超界)' not in paths14)
+
+    # 场景2：节流到期 + PW 有效 → 走 PW 主路径刷新(仍不碰 WGC)，证明未冻结
+    gg14.fill = 'content'
+    cap14._pw_retry_ts = 99.0                      # now=100 → 1.0s 已到期
+    paths14.clear()
+    f2_14 = cap14.grab_window(88, anti_occlusion=True)
+    ok64_refresh = ('抗遮挡-超界PW重绘主路径(V1.72)' in paths14 and
+                    '抗遮挡-WGC回退(超界)' not in paths14)
+
+    # 场景3：PW 从未成功(_pw_has_frame=False) + WGC有帧 → 仍走 WGC 回退兜底
+    cap14._pw_has_frame = False
+    cap14._frame_kind_hwnd = 89
+    cap14._pw_retry_ts = 100.0
+    paths14.clear()
+    f3_14 = cap14.grab_window(89, anti_occlusion=True)
+    ok64_fallback = ('抗遮挡-WGC回退(超界)' in paths14)
+
+    f64_behavior = ok64_reuse and ok64_refresh and ok64_fallback
+    if not f64_behavior:
+        print(f'  F64 子项: reuse={ok64_reuse} refresh={ok64_refresh} '
+              f'fallback={ok64_fallback} paths={paths14}')
+except Exception as _e:
+    print('  F64 行为异常: %s' % _e)
+finally:
+    sys.platform = _pl14_saved
+    if _ct14_saved is not None:
+        sys.modules['ctypes'] = _ct14_saved
+    else:
+        sys.modules.pop('ctypes', None)
+report('F64 V1.80：超界PW节流复用PW末帧(根治ComicsViewer轮播帧源横跳屏闪)',
+       f64_static and f64_behavior,
+       f'静态={f64_static} 行为={f64_behavior}')
+
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)
 print(f'结果: {len(PASS)} PASS / {len(FAIL)} FAIL  (共 {len(PASS)+len(FAIL)} 项)')
