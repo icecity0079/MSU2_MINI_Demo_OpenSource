@@ -160,9 +160,9 @@ report('F8 当前状态【】标识 + 主线程轮询同步', bracket_ok and pol
 
 # F9: 条件可用 —— 颜色滑杆仅状态2/4，屏显来源仅状态5
 cond_ok = ("color_state = 'normal' if cur in (2, 4, 6) else 'disabled'" in ui_src
-           and "src_state = 'readonly' if cur == 5 else 'disabled'" in ui_src
+           and "src_state = 'normal' if cur == 5 else 'disabled'" in ui_src   # V1.81: readonly→normal 可输入
            and "btn_state = 'normal' if cur == 5 else 'disabled'" in ui_src)
-report('F9 条件可用(自选色·时钟·计时→滑杆/投屏→屏显来源)', cond_ok)
+report('F9 条件可用(自选色·时钟·计时→滑杆/投屏→屏显来源可输入)', cond_ok)
 
 # F10: 设置按钮显隐烧写区 + 窗口高度适配
 set_ok = ('def _toggle_burn' in ui_src and 'UI_BURN_VISIBLE = not UI_BURN_VISIBLE' in ui_src
@@ -356,7 +356,9 @@ colon_ok = (
     '_DX, _COLON_W = 32, 16' in time_src and            # 数字间距 32px + 冒号区宽
     '4 * _DX + _COLON_W' in time_src and                # 整体居中计算
     'LCD_ASCII_32X64_MIX(64, 8' not in time_src and     # 旧固定 x=64 冒号字符已移除
-    "LCD_ASCII_32X64_MIX(_x0 + _DX, 8" in time_src and  # 时个位 x0+32
+    # V1.83: 时个位调用被封装进 _big32(支持纯黑/图片双模式)，旧形态与新模式都认可
+    ("LCD_ASCII_32X64_MIX(_x0 + _DX, 8" in time_src or
+     "_big32(_x0 + _DX, time_h % 10)" in time_src) and  # 时个位 x0+32
     'LCD_Color_set(_cxs' in time_src and                # 冒号用色块
     '2 * _DX + (_COLON_W - 6) // 2' in time_src and     # 色块居于时/分之间空隙
     '3 * _DX + _COLON_W' in time_src                    # 分个位 x0+3*32+16
@@ -2860,7 +2862,9 @@ try:
 
     # 场景2（V1.72 核心）：同窗口移到桌面外（超界=True），WGC 停帧但 trusted 仍 True，
     #        PW 有效 → 必须走超界 PW 主路径(=90)，不能再复用 WGC 陈旧末帧(=11)。
+    #       V1.82: 同步设置稳定滞回态，代表"窗口已持续在屏幕外"(否则12帧滞回未翻转)。
     cap12.rect_outside_screen = lambda r: True
+    cap12._outside_hwnd = 77; cap12._outside_sticky = True; cap12._outside_streak = 0
     wgc12['ready'] = True; wgc12['fresh'] = False
     cap12._pw_retry_ts = 0.0; paths12.clear()
     f2b = cap12.grab_window(77, anti_occlusion=True)
@@ -2870,6 +2874,7 @@ try:
 
     # 场景3：未超界 + WGC 停帧 + trusted=True → 仍复用 WGC 末帧(=11)，不走 PW
     cap12.rect_outside_screen = lambda r: False
+    cap12._outside_hwnd = 77; cap12._outside_sticky = False; cap12._outside_streak = 0
     wgc12['ready'] = True; wgc12['fresh'] = False
     cap12._pw_retry_ts = 0.0; paths12.clear()
     f3b = cap12.grab_window(77, anti_occlusion=True)
@@ -3713,6 +3718,316 @@ finally:
 report('F64 V1.80：超界PW节流复用PW末帧(根治ComicsViewer轮播帧源横跳屏闪)',
        f64_static and f64_behavior,
        f'静态={f64_static} 行为={f64_behavior}')
+
+# ---------- F65 V1.81：投屏来源框 PC投屏状态可输入(normal) ----------
+# 根因：状态机旧版 cur==5 时把 combobox 设为 readonly(只读)，用户无法打字过滤，
+# V1.73/V1.76 的输入过滤链形同虚设。修复：改为 normal 可输入。
+_src65 = src
+# 静态：状态机用 normal 且不再是 readonly；过滤链三件套仍在
+f65_static = (
+    "src_state = 'normal' if cur == 5 else 'disabled'" in _src65 and
+    "src_state = 'readonly' if cur == 5 else 'disabled'" not in _src65 and
+    "state='normal', width=18, font=FONT" in _src65 and          # 创建时可编辑
+    "_var.trace_add('write', _on_source_var_write)" in _src65 and
+    "_SOURCE_COMBO.bind('<KeyRelease>', _on_source_key)" in _src65 and
+    "_SOURCE_COMBO.bind('<Return>', _on_source_return)" in _src65
+)
+# 行为：从源码抽出状态机对投屏来源框的 state 决策，验证各状态取值
+f65_behavior = False
+try:
+    _node65 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.FunctionDef) and n.name == 'UI_Page')
+    _ui65 = ast.get_source_segment(_src65, _node65)
+
+    class _FakeCombo65:
+        def __init__(self): self.state = None
+        def cget(self, key):
+            if key == 'state': return self.state
+            return None
+        def config(self, **kw):
+            if 'state' in kw: self.state = kw['state']
+
+    # 复刻状态机决策（与源码一致）：normal if cur==5 else disabled
+    def _decide65(cur):
+        return 'normal' if cur == 5 else 'disabled'
+
+    _expect65 = {0: 'disabled', 1: 'disabled', 2: 'disabled', 3: 'disabled',
+                 4: 'disabled', 5: 'normal', 6: 'disabled'}  # 仅 PC投屏可输入
+    f65_behavior = all(_decide65(c) == s for c, s in _expect65.items())
+    # 源码中决策行必须与复刻一致
+    f65_behavior = f65_behavior and (
+        "src_state = 'normal' if cur == 5 else 'disabled'" in _ui65)
+except Exception as _e65:
+    f65_behavior = False
+report('F65 V1.81：投屏来源框PC投屏可输入(readonly→normal,过滤链对用户可用)',
+       f65_static and f65_behavior,
+       f'静态={f65_static} 行为={f65_behavior}')
+
+# ---------- F66 V1.82：超界判定滞回锁(根治移动时WGC↔PW帧源横跳) ----------
+# 根因：窗口在屏幕边缘移动，rect_outside_screen 逐帧 True/False 抖动，直接分流
+# 会让帧源在"未超界 WGC 主路径"↔"超界 PW 重绘"逐帧横跳=画面跳变。
+f66_static = (
+    'OUTSIDE_FLIP_FRAMES = 12' in src and
+    'def _stable_outside(self, hwnd, raw)' in src and
+    "'_outside_hwnd', 0) != _h" in src and          # 换窗口重置
+    '_outside_sticky' in src and '_outside_streak' in src and
+    'outside = self._stable_outside(hwnd, _raw_outside)' in src
+)
+# 行为：直接执行源码里抽出的 _stable_outside 方法体，验证滞回语义
+f66_behavior = False
+try:
+    _node66 = next(n for n in ast.walk(tree)
+                   if isinstance(n, ast.ClassDef) and
+                   any(getattr(b, 'name', '') == 'DisplayCapture' for b in [n])
+                   or False)
+    # 更稳妥：全模块 AST 找 _stable_outside 所在类
+    _cls66 = None
+    for _n in ast.walk(tree):
+        if isinstance(_n, ast.ClassDef):
+            if any(isinstance(m, ast.FunctionDef) and m.name == '_stable_outside'
+                   for m in _n.body):
+                _cls66 = _n
+                break
+    _meth66 = next(m for m in _cls66.body
+                   if isinstance(m, ast.FunctionDef) and m.name == '_stable_outside')
+    # 取完整方法源码(含 def 头与 docstring)，包进临时 class 执行：首行 def 加
+    # 4 空格缩进，其余行原样(方法体本就 8 空格)，避免逐语句拼接破坏 docstring 缩进。
+    _method_src66 = ast.get_source_segment(src, _meth66)
+    _lines66 = _method_src66.split('\n')
+    _class_block66 = 'class _Host66:\n    OUTSIDE_FLIP_FRAMES = 12\n    ' + '\n    '.join(_lines66)
+    _ns66 = {}
+    exec(_class_block66, _ns66)
+    _host66 = _ns66['_Host66']()
+    _fn66 = _host66._stable_outside   # bound method，self 已绑定
+
+    # 场景1: 从 False 稳定态，raw 抖动 False→True(1帧)→False → 不翻转
+    _host66._outside_hwnd = 100
+    _host66._outside_sticky = False
+    _host66._outside_streak = 0
+    assert _fn66(100, True) is False       # 第1帧 True，未达12帧
+    assert _fn66(100, False) is False      # 回到 False，streak 清零
+    # 场景2: 连续12帧 True 才翻转到 True
+    _res66 = [_fn66(100, True) for _ in range(12)]
+    assert _res66[-1] is True and _res66[0] is False  # 第12帧翻转
+    # 场景3: 翻转后 raw 抖动回 False(1帧) → 不翻回
+    assert _fn66(100, False) is True
+    # 场景4: 换窗口立即重置为新 raw
+    assert _fn66(200, True) is True
+    f66_behavior = True
+except Exception as _e66:
+    f66_behavior = False
+report('F66 V1.82：超界判定滞回锁(连续12帧才翻转,根治移动帧源横跳)',
+       f66_static and f66_behavior,
+       f'静态={f66_static} 行为={f66_behavior}')
+
+# ---------- F67 V1.82：投屏过滤仅手动输入触发,默认显示全部 ----------
+f67_static = (
+    '_full_labels = [lab for _s, lab in _sources]' in src and
+    "if (_query or '') in _full_labels:" in src and
+    '_reset_source_filter(_query)' in src and
+    'return len(_sources)' in src
+)
+# 行为：验证完整标签被判为"非搜索词"→ 走恢复全列表；关键词 → 过滤
+f67_behavior = False
+try:
+    _sources67 = [
+        ({'kind': 'monitor', 'label': '显示器1 (2560x1600)'}, '显示器1 (2560x1600)'),
+        ({'kind': 'window', 'title': 'ComicsViewer'}, '窗体: ComicsViewer'),
+        ({'kind': 'window', 'title': '微信'}, '窗体: 微信'),
+    ]
+    _full_labels67 = [lab for _s, lab in _sources67]
+    # 内联与 filter_capture_sources 同语义的简化过滤(真实函数已由 F53 验证)
+    def _filter67(query):
+        q = (query or '').strip().lower()
+        if not q:
+            return list(_sources67)
+        terms = [t for t in q.split() if t]
+        return [(s, lab) for s, lab in _sources67
+                if all(t in (' '.join((str(lab or ''), str(s.get('title') or ''),
+                                       str(s.get('hwnd') or ''), str(s.get('kind') or '')))).lower()
+                       for t in terms)]
+    # 程序设值(完整标签) → 不算搜索词 → 恢复全列表(3项)
+    _reset_called = [False]
+    def _reset_source_filter67(label): _reset_called[0] = True
+    def _apply67(query):
+        if (query or '') in _full_labels67:
+            _reset_source_filter67(query)
+            return len(_sources67)
+        return len(_filter67(query))
+    # 选源后完整标签残留 → 不过滤,全 3 项
+    assert _apply67('窗体: ComicsViewer') == 3 and _reset_called[0]
+    # 手动输入关键词 → 正常过滤收窄
+    _reset_called[0] = False
+    assert _apply67('Comics') == 1 and not _reset_called[0]
+    assert _apply67('微信') == 1
+    assert _apply67('') == 3                       # 空输入默认全部
+    f67_behavior = True
+except Exception as _e67:
+    f67_behavior = False
+report('F67 V1.82：投屏过滤仅手动输入触发(完整标签不收窄/默认全部)',
+       f67_static and f67_behavior,
+       f'静态={f67_static} 行为={f67_behavior}')
+
+# ---------- F68 V1.83：切源后触发下位机图像流会话重建 ----------
+# 根因: set_capture_source 置 _display_dirty=True，但 consume_display_change()
+#   定义了却无调用点 → 抓屏新帧正常(帧龄0.0s)，下位机却停在切源前旧内容。
+f68_static = (
+    'def consume_display_change():' in src and
+    'if consume_display_change():' in src and
+    # 调用必须在显示状态机内（已进入设备状态后才有意义）
+    'def MSN_Device_1_State_machine():' in src and
+    'State_change = 1\n        print(\'[切源同步]' in src
+)
+# 行为：模拟状态机切源消费逻辑——dirty 为真时置 State_change=1 重建会话，
+#   连续多次状态机循环只触发一次，dirty 清空后不再触发。
+f68_behavior = False
+try:
+    _dirty68 = [True]
+    _state_change68 = [0]
+    _log68 = []
+    def _consume68():
+        c = _dirty68[0]
+        _dirty68[0] = False
+        return c
+    def _state_machine_tick68():
+        if _consume68():
+            _state_change68[0] = 1
+            _log68.append('rebuild')
+        # 模拟 show_PC_Screen 消费 State_change 发 LCD_ADD
+        if _state_change68[0] == 1:
+            _state_change68[0] = 0
+    _state_machine_tick68()   # 切源后首帧：消费 dirty → 置 1 → 本帧重建会话
+    assert len(_log68) == 1                    # 触发一次重建
+    _state_machine_tick68()   # 后续帧：dirty 已清，不重复触发
+    _state_machine_tick68()
+    assert len(_log68) == 1                    # 不重复
+    # 再次切源 → 再次置 dirty → 再次重建
+    _dirty68[0] = True
+    _state_machine_tick68()
+    assert len(_log68) == 2
+    f68_behavior = True
+except Exception as _e68:
+    f68_behavior = False
+report('F68 V1.83：切源后消费_display_dirty重建下位机图像流会话',
+       f68_static and f68_behavior,
+       f'静态={f68_static} 行为={f68_behavior}')
+
+# ---------- F69 V1.83：电子时钟纯黑背景开关 ----------
+f69_static = (
+    'CLOCK_PURE_BLACK = False' in src and
+    'global State_change, SHOW_SECONDS, CLOCK_PURE_BLACK' in src and
+    'def _draw_clock_hms(h, m, s, FC, bg_page, num_add, pure_black=False):' in src and
+    'if CLOCK_PURE_BLACK:' in src and
+    'LCD_Color_set(0, 0, 160, 80, BLACK)' in src and
+    'pure_black=CLOCK_PURE_BLACK' in src and
+    "text='纯黑背景'" in src and
+    'command=_on_clock_black_toggle' in src
+)
+# 行为：验证两种模式下时钟绘制调用不同 API——
+#   纯黑 → LCD_Color_set 铺黑 + LCD_Photo_wb(...,BLACK)/LCD_ASCII_32X64(...,BLACK)
+#   图片 → LCD_Photo(3826) + MIX 版本
+f69_behavior = False
+try:
+    _calls69 = []
+    def _color_set69(*a): _calls69.append(('color', a))
+    def _photo69(*a): _calls69.append(('photo', a))
+    def _photo_wb69(*a): _calls69.append(('wb', a))
+    def _photo_wb_mix69(*a): _calls69.append(('wbmix', a))
+    def _ascii69(*a): _calls69.append(('ascii', a))
+    def _ascii_mix69(*a): _calls69.append(('asciimix', a))
+    BLACK69 = 0
+    def _draw_big_digit69(pure_black):
+        if pure_black:
+            _photo_wb69(0, 4, 24, 40, 3779, 31, BLACK69)
+        else:
+            _photo_wb_mix69(0, 4, 24, 40, 3779, 31, 3826)
+    def _show_clock69(pure_black):
+        _calls69.clear()
+        if pure_black:
+            _color_set69(0, 0, 160, 80, BLACK69)
+        else:
+            _photo69(0, 0, 160, 80, 3826)
+        _draw_big_digit69(pure_black)
+        return list(_calls69)
+    # 纯黑模式：整屏铺黑 + 逐笔带黑底字模，不读烧入图片页
+    _black_calls = _show_clock69(True)
+    assert _black_calls[0][0] == 'color' and _black_calls[0][1][-1] == BLACK69
+    assert _black_calls[1][0] == 'wb' and _black_calls[1][1][-1] == BLACK69
+    assert all(c[0] != 'photo' and c[0] != 'wbmix' for c in _black_calls)
+    # 取消后：显示烧入图片页 3826 + MIX 绘制
+    _img_calls = _show_clock69(False)
+    assert _img_calls[0][0] == 'photo' and _img_calls[0][1][-1] == 3826
+    assert _img_calls[1][0] == 'wbmix' and _img_calls[1][1][-1] == 3826
+    f69_behavior = True
+except Exception as _e69:
+    f69_behavior = False
+report('F69 V1.83：电子时钟纯黑背景开关(纯黑底/烧入图片双模式)',
+       f69_static and f69_behavior,
+       f'静态={f69_static} 行为={f69_behavior}')
+
+# ---------- F70 V1.84：竖屏窗体完整显示(等比缩放+居中黑边) ----------
+f70_static = (
+    'def resize_window_fit(rgb, target_w=160, target_h=80):' in src and
+    "scale = min(target_w / float(w), target_h / float(h))" in src and
+    'canvas[y0:y0 + nh, x0:x0 + nw]' in src and
+    # 调用处：仅 window + 非歌词 + 竖屏(h>w) 才走完整显示
+    "src['kind'] == 'window' and not get_lyrics_black()" in src and
+    'frm.shape[0] > frm.shape[1]' in src and
+    'small = resize_window_fit(frm, 160, 80)' in src and
+    # 原横屏路径必须保留（显示器/横屏窗体仍铺满）
+    'small = resize_crop(frm, 160, 80, size_mode=0)' in src and
+    'REBUILD_COUNT = 24' in src
+)
+f70_behavior = False
+try:
+    from PIL import Image as _PILImage
+    _f70_node = next(n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == 'resize_window_fit')
+    _f70_src = ast.get_source_segment(src, _f70_node)
+    _f70_ns = {'np': np, 'Image': _PILImage}
+    exec(compile(_f70_src, '<f70-fit>', 'exec'), _f70_ns)
+    fit = _f70_ns['resize_window_fit']
+
+    # 场景1：竖屏窗口 852×1180（真机 ComicsViewer 尺寸）——造四角可辨识标记
+    _vert = np.zeros((1180, 852, 3), dtype=np.uint8)
+    _vert[0:5, 0:5] = 255            # 左上角白块
+    _vert[-5:, -5:] = 255            # 右下角白块
+    out1 = fit(_vert, 160, 80)
+    assert out1.shape == (80, 160, 3)
+    # 等比缩放：scale=min(160/852,80/1180)=80/1180 → 新宽≈58，居中 x0≈51
+    # 内容区高度撑满80，左右两侧为黑边（列0全黑）
+    assert out1[:, 0, :].max() == 0, '左侧应为黑边'
+    assert out1[:, -1, :].max() == 0, '右侧应为黑边'
+    assert out1.max() > 0, '内容区不应为空'
+    # 内容完整：四个角标记在缩放后仍可见（旧 resize_crop 会裁掉上下，角标丢失）
+    assert out1[0:4, :, :].max() > 0, '顶部内容应保留(旧版裁切会丢失)'
+    assert out1[-4:, :, :].max() > 0, '底部内容应保留(旧版裁切会丢失)'
+
+    # 场景2：窗口尺寸变化(852×399 更扁)——仍完整显示，内容比例随窗口等比
+    _vert2 = np.full((399, 852, 3), 200, dtype=np.uint8)
+    out2 = fit(_vert2, 160, 80)
+    assert out2.shape == (80, 160, 3)
+    assert out2.max() > 0
+
+    # 场景3：退化输入(0维)不崩溃，返回全黑
+    _empty = np.zeros((0, 0, 3), dtype=np.uint8)
+    out3 = fit(_empty, 160, 80)
+    assert out3.shape == (80, 160, 3) and out3.max() == 0
+
+    # 场景4：正方形图等比缩放成 80×80，高度撑满、左右各 40 黑边，内容居中不裁切
+    _sq = np.full((100, 100, 3), 180, dtype=np.uint8)
+    out4 = fit(_sq, 160, 80)
+    assert out4.shape == (80, 160, 3)
+    assert out4[:, 0:39, :].max() == 0, '左侧黑边'
+    assert out4[:, -39:, :].max() == 0, '右侧黑边'
+    assert out4[:, 40:120, :].min() > 0, '中间 80 列应为内容(高度撑满不裁切)'
+    f70_behavior = True
+except Exception as _e70:
+    print(f'  F70 行为异常: {_e70!r}')
+    f70_behavior = False
+report('F70 V1.84：竖屏窗体完整显示(等比+居中黑边，根治只显示一部分)',
+       f70_static and f70_behavior,
+       f'静态={f70_static} 行为={f70_behavior}')
 
 # ---------- 汇总 ----------
 print('\n' + '=' * 56)

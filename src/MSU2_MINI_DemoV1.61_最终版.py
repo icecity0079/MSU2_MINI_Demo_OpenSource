@@ -16,7 +16,7 @@ MSU2 MINI Demo V1.61 - 逆向还原/改造版源码
   * 目标设备协议细节来自对字节码常量的静态推断，未经硬件实测验证。
 
 完善者 : icecity0079（开源维护 / 功能完善）
-修复批次 : V1.80（真机八修：① 根治切换视频源后设备丢失——抓屏无帧(投屏源问题)不再累加 Screen_Error 误判 Device_State=0 触发串口重枚举，移除重复 Thread1.start()，握手响应改子串搜索容忍残留 \x00MSN01；② 根治 ComicsViewer 轮播屏闪——超界 PW 节流间隙改为复用 PW 末帧，不再掉到超界 WGC 黑边帧，帧源不再 PW↔WGC 逐帧横跳。V1.79 稳帧带宽保护保留;源码文件名沿用 V1.61）
+修复批次 : V1.84（在 V1.83 双修基础上新增「竖屏窗体完整显示」：resize_window_fit 整窗等比缩放居中贴黑底，根治 ComicsViewer 竖窗(852×1180)被 resize_crop 垂直居中裁切只剩中间约36%、且窗口尺寸变化时裁切范围漂移的问题；仅 h>w 竖屏窗体生效，横屏窗体/显示器仍铺满不变。V1.83 双修为：① 根治「切换投屏源后下位机画面停在旧内容」——抓屏帧龄0.0s证明新帧正常产出，但 set_capture_source 置的 _display_dirty 标志对应 consume_display_change() 全文件无调用点，下位机图像流会话未重建；补接状态机消费→State_change=1→LCD_ADD 重建会话。② 新增「电子时钟纯黑背景」复选——勾选后电子时钟整屏纯黑底+彩色字(逐笔带黑底不读烧入图片)，取消后恢复显示当前烧入图片；仅作用于电子时钟状态4。V1.82 移动跳变滞回锁/投屏过滤、V1.81 可输入框、V1.80 切源设备丢失/轮播屏闪、V1.79 稳帧均保留;源码文件名沿用 V1.61）
 开源仓库 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource
 发布下载 : https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource/releases
 ============================================================
@@ -168,6 +168,10 @@ photo_path1 = photo_path2 = photo_path3 = photo_path4 = ''
 path1 = path2 = path3 = path4 = ''
 # V1.61: 电子时钟控制——是否显示秒数、本机字体下拉、字库烧写标志/数据
 SHOW_SECONDS = False                 # 单选框：是否在角落显示小秒
+# V1.83: 电子时钟「纯黑背景」开关——True 用整屏黑底+彩色字(不读烧入图片页)，
+#   False 保持原行为(先铺 Flash 3826 页烧入的时钟背景图，再用 MIX 绘制数字)。
+#   仅作用于电子时钟(状态4)，不影响电子计时(状态6，本就纯黑)。
+CLOCK_PURE_BLACK = False
 font_path = ''                       # 选中字体对应的本地字体文件(.ttf/.otf/.ttc)路径
 font_family = ''                     # 选中的字体族名（下拉预览显示用）
 FONT_ITEMS = []                      # [(字体族名, 字体文件路径)]，启动时枚举本机所有字体
@@ -288,8 +292,8 @@ _ID_TIMER_START = 1020       # V1.77: 托盘「电子计时」二级菜单命令
 _ID_TIMER_PAUSE = 1021
 _ID_TIMER_RESET = 1022
 # V1.77: 重构批次数——窗口标题显示，用于标记当前重构进度。
-# 与版本记录 V1.61rNN 的 NN 一致：V1.72=r12 … V1.80=r20。每次重构 +1。
-REBUILD_COUNT = 20
+# 与版本记录 V1.61rNN 的 NN 一致：V1.72=r12 … V1.84=r24。每次重构 +1。
+REBUILD_COUNT = 24
 # V1.61: 「关于」信息（完善者 / GitHub 地址）——集中为常量，发布前改这里即可
 # 完善者身份 + 开源仓库 + Release 下载页，程序内「关于」对话框完整展示。
 GITHUB_URL = 'https://github.com/icecity0079/MSU2_MINI_Demo_OpenSource'
@@ -1835,6 +1839,35 @@ def resize_lyrics_letterbox(rgb, target_w=160, target_h=80):
     return canvas
 
 
+def resize_window_fit(rgb, target_w=160, target_h=80):
+    """V1.84: 竖屏窗体「完整显示+黑边」——整窗等比缩放居中贴黑底，绝不裁切内容。
+
+    真机根因：ComicsViewer 是竖屏窗口(约 852×1180，高>宽)，而 LCD 是 160×80
+    横屏。旧 resize_crop(size_mode=0) 对非宽横条(w<h*2)按宽度缩放到 160 后
+    `nh = 160*1180//852 ≈ 221`，再垂直居中裁 `y0=(221-80)//2=70..150`，
+    只保留中间 80/221 ≈ 36% 的内容 → 用户所见「只显示窗体的一部分」。
+    且窗口高度随图片/拖动变化(1180→399→765)时 nh 与 y0 一起漂移 →
+    「拖动窗口位置，显示范围也会变化」；nh<80 时 y0 甚至为负，裁切错乱。
+
+    本函数整图等比缩放(scale=min)后居中贴黑底，内容 100% 可见、不变形，
+    两侧留黑边。仅用于竖屏窗体(h>w)；横屏窗体/显示器仍走 resize_crop 铺满。
+    与歌词 letterbox 同语义，独立命名以便回归定位。
+    """
+    h, w = rgb.shape[:2]
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    if h <= 0 or w <= 0:
+        return canvas
+    im = Image.fromarray(rgb)
+    scale = min(target_w / float(w), target_h / float(h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    im1 = im.resize((nw, nh))
+    x0 = (target_w - nw) // 2
+    y0 = (target_h - nh) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = np.asarray(im1).copy()
+    return canvas
+
+
 def resize_lyrics_by_height(rgb, target_w=160, target_h=80, height_fill=1.0,
                             align='left'):
     """V1.61 歌词专用缩放：**按高度**等比放大，忽略歌词条整体宽度。
@@ -2080,6 +2113,44 @@ class DisplayCapture:
         vx, vy, vr, vb = bounds
         return left < vx or top < vy or right > vr or bottom > vb
 
+    # V1.82: 超界判定滞回锁阈值——连续 N 帧 raw 与当前 sticky 不同才翻转。
+    #   真机铁证: 窗口在屏幕边缘移动时 rect_outside_screen 逐帧 True/False 抖动,
+    #   若直接分流, 帧源就在"未超界 WGC 主路径"↔"超界 PW 重绘"之间横跳 = 画面跳变
+    #   (用户停在原地后单一帧源能抓全, 故画面完整)。12 帧约 0.2s@60fps ~ 0.6s@20fps。
+    OUTSIDE_FLIP_FRAMES = 12
+
+    def _stable_outside(self, hwnd, raw):
+        """V1.82: 超界判定滞回锁——根治窗口在屏幕边缘移动时帧源 WGC↔PW 逐帧横跳。
+
+        raw = rect_outside_screen() 的逐帧原始结果，边缘轻微移动时会 True/False 抖动。
+        规则：raw 与当前 sticky 不同时不立即翻转，需连续 OUTSIDE_FLIP_FRAMES 帧一致
+        才翻转，期间沿用旧 sticky；换窗口(hwnd)立即重置。这样：
+          • 边缘抖动(streak 反复被打断)→ sticky 不变 → 帧源不横跳 → 画面不跳变；
+          • 真正持续移出屏幕(连续 N 帧 raw=True)→ 翻转 sticky=True → 走 PW 主路径，
+            完整保留 V1.72 "持续超界仍走 PW" 的核心行为；
+          • 停在原地后 sticky 稳定在正确值 → 单一帧源抓全 → 画面完整。
+        """
+        try:
+            _h = int(hwnd)
+            if getattr(self, '_outside_hwnd', 0) != _h:
+                self._outside_hwnd = _h
+                self._outside_sticky = raw
+                self._outside_streak = 0
+                return raw
+            sticky = getattr(self, '_outside_sticky', raw)
+            if raw == sticky:
+                self._outside_streak = 0
+                return sticky
+            streak = getattr(self, '_outside_streak', 0) + 1
+            self._outside_streak = streak
+            if streak >= self.OUTSIDE_FLIP_FRAMES:
+                self._outside_sticky = raw
+                self._outside_streak = 0
+                return raw
+            return sticky
+        except Exception:
+            return raw
+
     def _diag_capture(self, hwnd, path, detail=''):
         """V1.68 去抖抓屏路径诊断：同一(hwnd,path)每 3 秒最多一条，避免刷屏。
 
@@ -2271,7 +2342,11 @@ class DisplayCapture:
             # 那部分是黑边；PrintWindow 让应用重绘整窗到内存 DC，与位置无关。
             # 故：超界 → PrintWindow 优先、WGC 回退；未超界 → WGC 优先。
             rect = self._window_rect(hwnd)
-            outside = self.rect_outside_screen(rect) if rect else False
+            # V1.82: 超界判定加滞回锁——raw 逐帧结果在屏幕边缘会抖动，直接用会让
+            # 帧源在 WGC(未超界)↔PW(超界)逐帧横跳=画面跳变。_stable_outside 只在新
+            # 状态连续 OUTSIDE_FLIP_FRAMES 帧稳定时才翻转，边缘抖动期间帧源保持不变。
+            _raw_outside = self.rect_outside_screen(rect) if rect else False
+            outside = self._stable_outside(hwnd, _raw_outside)
             now = time.time()
 
             def _cache(frm, path):
@@ -2562,6 +2637,12 @@ def capture_loop_60fps():
             small = resize_lyrics_by_height(frm, 160, 80,
                                             height_fill=LYRICS_HEIGHT_FILL,
                                             align=LYRICS_X_ALIGN)
+        elif (src['kind'] == 'window' and not get_lyrics_black() and
+              frm.shape[0] > frm.shape[1]):
+            # V1.84: 竖屏窗体(h>w)完整显示——整窗等比缩放居中贴黑底，不裁切。
+            #   根治 ComicsViewer 竖窗被 resize_crop 居中裁切只剩中间约36%、且
+            #   窗口尺寸变化时裁切范围漂移的问题。横屏窗体/显示器保持铺满不变。
+            small = resize_window_fit(frm, 160, 80)
         else:
             small = resize_crop(frm, 160, 80, size_mode=0)
         size_USE_X1 = 160
@@ -4437,7 +4518,7 @@ def _draw_7seg(x, y, digit, color, bg):
         LCD_Color_set(x + dx, y + dy, w, h, color)
 
 
-def _draw_clock_hms(h, m, s, FC, bg_page, num_add):
+def _draw_clock_hms(h, m, s, FC, bg_page, num_add, pure_black=False):
     """V1.61：显示秒时同屏两种字号——时/分大字 24×40，秒 16×27（宽高均为 2/3）。
 
     依据 MSU2 开发指南第 22 章：LCD_Photo_wb_MIX 传入的宽高必须与所存
@@ -4456,11 +4537,18 @@ def _draw_clock_hms(h, m, s, FC, bg_page, num_add):
 
     def _digit_big(_x, _y, _d):
         # 段B：24×40 字模 1:1 显示，宽高与字模一致 → 不变形
-        LCD_Photo_wb_MIX(_x, _y, _DW, _DH, num_add + 128 + _d, FC, bg_page)
+        # V1.83: 纯黑背景模式逐笔自带黑底，不读烧入的背景图片页
+        if pure_black:
+            LCD_Photo_wb(_x, _y, _DW, _DH, num_add + 128 + _d, FC, BLACK)
+        else:
+            LCD_Photo_wb_MIX(_x, _y, _DW, _DH, num_add + 128 + _d, FC, bg_page)
 
     def _digit_sec(_x, _y, _d):
         # 段C：16×27 字模 1:1 显示，数字 0~9 顺序存放
-        LCD_Photo_wb_MIX(_x, _y, _SW, _SH, num_add + 138 + _d, FC, bg_page)
+        if pure_black:
+            LCD_Photo_wb(_x, _y, _SW, _SH, num_add + 138 + _d, FC, BLACK)
+        else:
+            LCD_Photo_wb_MIX(_x, _y, _SW, _SH, num_add + 138 + _d, FC, bg_page)
 
     def _colon(_x, _y, _h):
         # 上下两个方点，落在数字高度的上 1/3 与下 1/3
@@ -4486,14 +4574,19 @@ def _draw_clock_hms(h, m, s, FC, bg_page, num_add):
 
 
 def show_PC_time():
-    global State_change, SHOW_SECONDS
+    global State_change, SHOW_SECONDS, CLOCK_PURE_BLACK
     # 时钟颜色跟随颜色选择器；color_use 为 0(未初始化)时回退蓝色
     FC = color_use if color_use else BLUE
     photo_add = 3826
     num_add = 3651
     if State_change == 1:
         State_change = 0
-        LCD_Photo(0, 0, 160, 80, photo_add)
+        # V1.83 纯黑背景：勾选后整屏铺黑(不读 Flash 3826 烧入图片)；
+        #   取消后恢复原行为——显示当前烧入的时钟背景图。
+        if CLOCK_PURE_BLACK:
+            LCD_Color_set(0, 0, 160, 80, BLACK)
+        else:
+            LCD_Photo(0, 0, 160, 80, photo_add)
     if State_change == 0:
         now = datetime.now()
         time_h = int(now.hour)
@@ -4501,7 +4594,9 @@ def show_PC_time():
         time_S = int(now.second)
         if SHOW_SECONDS:
             # V1.61: 同屏两种字号，时/分大字 24×40 + 秒 16×27
-            _draw_clock_hms(time_h, time_m, time_S, FC, photo_add, num_add)
+            # V1.83: 透传纯黑背景开关，数字逐笔自带黑底
+            _draw_clock_hms(time_h, time_m, time_S, FC, photo_add, num_add,
+                            pure_black=CLOCK_PURE_BLACK)
         else:
             # 不显示秒：32×64 原生大字（段A），整体居中。
             # 修复":"遮盖：原布局 x=8,40,64,88,120 中":"与相邻数字间距仅
@@ -4509,14 +4604,22 @@ def show_PC_time():
             # 4 个数字间距严格 32px(=字宽)不重叠：4*32+冒号16=144, 居中 x0=8。
             _DX, _COLON_W = 32, 16
             _x0 = (160 - (4 * _DX + _COLON_W)) // 2   # = 8
-            LCD_ASCII_32X64_MIX(_x0, 8, chr(time_h // 10 + 48), FC, photo_add, num_add)
-            LCD_ASCII_32X64_MIX(_x0 + _DX, 8, chr(time_h % 10 + 48), FC, photo_add, num_add)
+            # V1.83: 封装 32×64 数字绘制——纯黑模式用带黑底的 LCD_ASCII_32X64
+            #   (BC=BLACK)，否则用恢复烧入背景图的 MIX 版本。
+            def _big32(_x, _d):
+                _ch = chr(_d + 48)
+                if CLOCK_PURE_BLACK:
+                    LCD_ASCII_32X64(_x, 8, _ch, FC, BLACK, num_add)
+                else:
+                    LCD_ASCII_32X64_MIX(_x, 8, _ch, FC, photo_add, num_add)
+            _big32(_x0, time_h // 10)
+            _big32(_x0 + _DX, time_h % 10)
             # 冒号：上下两个色块，落在数字高度上 1/3 与下 1/3（不占 32px 字宽）
             _cxs = _x0 + 2 * _DX + (_COLON_W - 6) // 2
             LCD_Color_set(_cxs, 8 + 64 // 3, 6, 6, FC)
             LCD_Color_set(_cxs, 8 + 64 * 2 // 3 - 6, 6, 6, FC)
-            LCD_ASCII_32X64_MIX(_x0 + 2 * _DX + _COLON_W, 8, chr(time_m // 10 + 48), FC, photo_add, num_add)
-            LCD_ASCII_32X64_MIX(_x0 + 3 * _DX + _COLON_W, 8, chr(time_m % 10 + 48), FC, photo_add, num_add)
+            _big32(_x0 + 2 * _DX + _COLON_W, time_m // 10)
+            _big32(_x0 + 3 * _DX + _COLON_W, time_m % 10)
         time.sleep(0.2)
         return None
 
@@ -4736,7 +4839,7 @@ def UI_Page():
     global UI_BURN_WIDGETS, UI_BURN_VISIBLE, _SOURCE_COMBO, _SOURCE_BTN
     global UI_ROOT, _UI_RUNNING, Show_W, Show_H, TIMER_WIDGETS
     root = tk.Tk()
-    # V1.77: 标题显示当前重构批次数，标记重构进度（r12=V1.72 … r20=V1.80）
+    # V1.77: 标题显示当前重构批次数，标记重构进度（r12=V1.72 … r24=V1.84）
     root.title('USB屏幕助手 V1.61 (重构%d次)  ·  60fps  ·  状态可选' % REBUILD_COUNT)
     size_show = pyautogui.size()
     Show_X = int(size_show.width / 2) - int(Show_W / 2)
@@ -4996,6 +5099,17 @@ def UI_Page():
     def _apply_source_filter():
         nonlocal _shown_sources
         _query = _var.get()
+        # V1.82: "仅手动输入才过滤，无输入默认显示全部"。
+        #   根因：程序设值(选中投屏源后的 _reset_source_filter，或刷新后的整标签回填)
+        #   会触发 StringVar trace → root.after(10,_apply_source_filter)，若该延迟
+        #   过滤在设值后才执行，读到的就是完整标签(如"窗体: ComicsViewer")，于是把
+        #   候选列表收窄到 1 项 —— 真机日志 [投屏过滤] 查询='窗体: …' 命中=1/86 即此。
+        #   判定：完整标签 = 当前选中态，不是用户搜索词 → 恢复完整列表、不过滤。
+        #   用户手动输入的关键词不会恰好等于某完整标签，故不影响正常过滤。
+        _full_labels = [lab for _s, lab in _sources]
+        if (_query or '') in _full_labels:
+            _reset_source_filter(_query)
+            return len(_sources)
         _shown_sources = filter_capture_sources(_sources, _query)
         _SOURCE_COMBO['values'] = [lab for _, lab in _shown_sources]
         # V1.76: 诊断日志（仅查询非空时打印，限频靠用户输入节奏）——真机可确认
@@ -5287,6 +5401,24 @@ def UI_Page():
     _file_row(_burn_y0 + 0 * _burn_row_h, '时钟背景',
               Get_Photo_Path1, Writet_Photo_Path1, 'Label3')
 
+    # V1.83: 时钟背景行右侧「纯黑背景」复选——
+    #   勾选 → 电子时钟(状态4)整屏纯黑底+彩色字，不读烧入的时钟背景图；
+    #   取消 → 恢复显示当前烧入图片(Flash 3826 页)。仅作用于电子时钟。
+    #   放在选择按钮(x=M+310,w=170 → 到 M+480)与烧写按钮(x=RIGHT_BTN_X)之间空隙。
+    _CLOCK_BLACK_VAR = tk.IntVar(value=1 if CLOCK_PURE_BLACK else 0)
+
+    def _on_clock_black_toggle():
+        global CLOCK_PURE_BLACK, State_change
+        CLOCK_PURE_BLACK = bool(_CLOCK_BLACK_VAR.get())
+        State_change = 1   # 强制下一帧重绘时钟，立即看到纯黑/图片切换
+        print('电子时钟纯黑背景: %s (V1.83)' %
+              ('开启(纯黑底+彩色字)' if CLOCK_PURE_BLACK else '关闭(显示烧入图片)'))
+
+    _burn(tk.Checkbutton(root, text='纯黑背景', variable=_CLOCK_BLACK_VAR,
+                         command=_on_clock_black_toggle, font=FONT, bg='#F4F5F7',
+                         activebackground='#F4F5F7', anchor='w'),
+          x=M + 500, y=_burn_y0 + 0 * _burn_row_h, width=150, height=26, anchor='w')
+
     # ---- 行1：电子时钟字体选择（紧跟时钟背景行下方，与其他行同栏同款）----
     #   Label8 显示当前字体名 | 「选择字体」按钮 | 秒数单选 | 「烧写」
     _yf = _burn_y0 + 1 * _burn_row_h
@@ -5468,7 +5600,12 @@ def UI_Page():
                     State_change = 1   # 颜色变化触发刷新（原主线程逻辑移至此）
             except Exception:
                 pass
-            src_state = 'readonly' if cur == 5 else 'disabled'
+            # V1.81: 投屏来源框在 PC投屏 状态改为可输入(normal)——
+            # 旧版 readonly 只读导致用户无法在框内打字过滤，V1.73 的过滤链
+            # (StringVar.trace + <KeyRelease>) 形同虚设；日志里的 [投屏过滤]
+            # 全是程序切源设值触发的假象。改为 normal 后用户可直接输入关键词
+            # 收窄候选，点击/回车切换源，失焦自动恢复完整标签。非投屏状态仍禁用。
+            src_state = 'normal' if cur == 5 else 'disabled'
             if str(_SOURCE_COMBO.cget('state')) != src_state:
                 _SOURCE_COMBO.config(state=src_state)
             btn_state = 'normal' if cur == 5 else 'disabled'
@@ -5645,6 +5782,16 @@ def Get_MSN_Device():
 # ---- MSN_Device_1_State_machine ----
 def MSN_Device_1_State_machine():
     global LCD_Change_now, State_change, State_machine, color_use, key_eff, key_on, time_out, write_path1, write_path2, write_path3, write_path4, write_bg_flag, bg_file, bg_path, write_font_flag, font_bin_data
+    # V1.83 根治「切换投屏源后下位机画面停在旧内容」：
+    #   set_capture_source()/set_selected_monitor() 切源时会置 _display_dirty=True，
+    #   但旧版 consume_display_change() 定义了却全文件无调用点 —— 抓屏线程照常产出
+    #   新帧(帧龄0.0s)，下位机却没收到新的图像流窗口设置(LCD_ADD)，会话仍指向旧源，
+    #   于是画面冻结在切源前。进入 PC投屏时靠 State_change=1→show_PC_Screen→LCD_ADD
+    #   重建会话才能显示；切源属于同类"显示窗口变更"，必须同样触发一次 State_change。
+    #   放在状态机最前，仅消费一次标志，不影响其它状态的刷新逻辑。
+    if consume_display_change():
+        State_change = 1
+        print('[切源同步] 投屏源已变更，重建下位机图像流会话(V1.83)')
     if LCD_Change_now != LCD_Change_use:
         LCD_Change_now = LCD_Change_use
         LCD_State(LCD_Change_now)
